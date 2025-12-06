@@ -293,7 +293,7 @@ print(f"Training accuracy: {metadata.get('holdout_acc', 0)*100:.2f}%")
 def predict(image):
     """Main prediction function for Gradio interface"""
     if image is None:
-        return "Please upload an image", None
+        return "Please upload an image", None, None
     
     try:
         # Preprocess image
@@ -331,13 +331,55 @@ def predict(image):
         return f"Error processing image: {str(e)}", None, None
 
 # ---------------------------
+# API Prediction Function
+# ---------------------------
+
+def predict_api(image):
+    """API endpoint with JSON response"""
+    if image is None:
+        return {"success": False, "error": "No image provided"}
+    
+    try:
+        # Preprocess image
+        features, roi = preprocess_image(image)
+        
+        # Get pipeline components
+        scaler = pipeline.named_steps["scaler"]
+        pca = pipeline.named_steps["pca"]
+        svc = pipeline.named_steps["svc"]
+        
+        # Transform features
+        feat_scaled = scaler.transform([features])
+        feat_pca = pca.transform(feat_scaled)
+        
+        # Predict
+        prediction = svc.predict(feat_pca)[0]
+        probabilities = svc.predict_proba(feat_pca)[0]
+        
+        # Get all class probabilities
+        classes = svc.classes_
+        prob_dict = {str(cls): round(float(prob), 4) for cls, prob in zip(classes, probabilities)}
+        
+        return {
+            "success": True,
+            "prediction": str(prediction),
+            "confidence": round(float(probabilities.max()), 4),
+            "probabilities": prob_dict
+        }
+        
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+    except Exception as e:
+        return {"success": False, "error": f"Processing error: {str(e)}"}
+
+# ---------------------------
 # Gradio Interface
 # ---------------------------
 
 title = "Face Recognition with 2D DWT - PCA - SVM"
 description = """
 # Kelompok 5 - Face Recognition System
-
+---
 ### Team Members
 
 | No | Name | NIM |
@@ -346,9 +388,30 @@ description = """
 | 14 | **Fiera Ziadattun Nisa'** | 2341720220 |
 | 21 | **Nabeel Nizam** | 2341720155 |
 | 23 | **Rafiqo Adib Destarachmad** | 2341720214 |
-
 ---
+### How to Use
+1. Upload a photo containing a face
+2. The system will automatically detect, preprocess, and classify
+3. View the prediction result and confidence scores
+---
+"""
 
+api_notes="""
+### Pipeline Flow
+```
+Image → Face Detection → Preprocessing → DWT → PCA → SVM → Result
+```
+---
+### API Usage
+You can also use this as an API! Send requests to `/api/predict` or `/api/classify`
+---
+**Python Example:**
+```python
+from gradio_client import Client
+client = Client("https://your-space.hf.space")
+result = client.predict(image="photo.jpg", api_name="/classify")
+```
+---
 ### Technology Stack
 
 This application uses cutting-edge image processing techniques:
@@ -360,36 +423,46 @@ This application uses cutting-edge image processing techniques:
 | 3 | **Feature Extraction** | 2D Discrete Wavelet Transform (DWT) |
 | 4 | **Dimensionality Reduction** | Principal Component Analysis (PCA) |
 | 5 | **Classification** | Support Vector Machine (SVM) |
-
 ---
-
-### How to Use
-1. Upload a photo containing a face
-2. The system will automatically detect, preprocess, and classify
-3. View the prediction result and confidence scores
-
----
-
-### Pipeline Flow
-```
-Image → Face Detection → Preprocessing → DWT → PCA → SVM → Result
-```
 """
 
-# Create Gradio interface
-demo = gr.Interface(
-    fn=predict,
-    inputs=gr.Image(type="numpy", label="Upload Face Image"),
-    outputs=[
-        gr.Markdown(label="Result"),
-        gr.Label(label="Class Probabilities", num_top_classes=5),
-        gr.Image(label="Processed Face ROI")
-    ],
-    title=title,
-    description=description,
-    examples=[],
-    flagging_mode="never"
-)
+# ---------------------------
+# Gradio Interface with Blocks
+# ---------------------------
+
+with gr.Blocks(title=title) as demo:
+    gr.Markdown(f"# {title}")
+    gr.Markdown(description)
+    
+    with gr.Row():
+        with gr.Column(scale=1):
+            input_image = gr.Image(type="numpy", label="📷 Upload Face Image")
+            submit_btn = gr.Button("🔍 Classify", variant="primary", size="lg")
+        
+        with gr.Column(scale=1):
+            result_text = gr.Markdown(label="Result")
+            prob_label = gr.Label(label="📊 Class Probabilities", num_top_classes=5)
+            roi_image = gr.Image(label="🖼️ Processed Face ROI")
+    
+    # UI endpoint (also accessible as API at /api/predict)
+    submit_btn.click(
+        fn=predict,
+        inputs=input_image,
+        outputs=[result_text, prob_label, roi_image],
+        api_name="predict"
+    )
+    
+    gr.Markdown(api_notes)
+
+    # JSON API endpoint at /api/classify
+    api_image = gr.Image(type="numpy", visible=False)
+    api_output = gr.JSON(visible=False)
+    api_image.change(
+        fn=predict_api,
+        inputs=api_image,
+        outputs=api_output,
+        api_name="classify"
+    )
 
 if __name__ == "__main__":
     demo.launch()
