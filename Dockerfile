@@ -45,6 +45,12 @@ RUN wget -q http://dlib.net/files/shape_predictor_68_face_landmarks.dat.bz2 && \
     bzip2 -d shape_predictor_68_face_landmarks.dat.bz2
 
 # Copy your application files
+COPY config.py /app/
+COPY preprocessing.py /app/
+COPY auth.py /app/
+COPY classifier.py /app/
+COPY api_routes.py /app/
+COPY gradio_ui.py /app/
 COPY app.py /app/
 COPY pipeline_C5.pkl /app/
 
