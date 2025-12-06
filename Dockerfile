@@ -22,7 +22,7 @@ COPY requirements.txt /app/requirements.txt
 RUN conda create -n face python=3.10 -y && \
     conda install -n face -c conda-forge -y \
         dlib \
-        numpy \
+        numpy==2.0.1 \
         scipy \
         scikit-learn \
         pywavelets \
@@ -52,7 +52,9 @@ COPY classifier.py /app/
 COPY api_routes.py /app/
 COPY gradio_ui.py /app/
 COPY app.py /app/
+COPY pipeline_C1.pkl /app/
 COPY pipeline_C5.pkl /app/
+COPY pipeline_C10.pkl /app/
 
 # Create user
 RUN useradd -m -u 1000 user && chown -R user:user /app
