@@ -39,7 +39,20 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 30
 # Demo users (replace with database in production)
 USERS_DB = {
     "admin": {"password": "admin123", "role": "admin"},
-    "user": {"password": "user123", "role": "user"},
+    "Adib": {"password": "Adib123", "role": "user"},
+    "Ashrul": {"password": "Ashrul123", "role": "user"},
+    "Fabian": {"password": "Fabian123", "role": "user"},
+    "Fiera": {"password": "Fiera123", "role": "user"},
+    "Luqman": {"password": "Luqman123", "role": "user"},
+    "Rifqi": {"password": "Rifqi123", "role": "user"},
+    "Valentina": {"password": "Valentina123", "role": "user"},
+    "Adri": {"password": "Adri123", "role": "user"},
+    "Dika": {"password": "Dika123", "role": "user"},
+    "Ferdyan": {"password": "Ferdyan123", "role": "user"},
+    "Hizkia": {"password": "Hizkia123", "role": "user"},
+    "Nabel": {"password": "Nabel123", "role": "user"},
+    "Satria": {"password": "Satria123", "role": "user"},
+    "Zaki": {"password": "Zaki123", "role": "user"},
 }
 
 # ---------------------------
@@ -84,6 +97,7 @@ class ClassifyRequest(BaseModel):
 class ClassifyResponse(BaseModel):
     success: bool
     prediction: Optional[str] = None
+    grant_access: bool = False
     confidence: Optional[float] = None
     probabilities: Optional[dict] = None
     error: Optional[str] = None
@@ -390,10 +404,10 @@ async def get_current_user(user: UserInfo = Depends(verify_token)):
     return {"username": user.username, "role": user.role}
 
 @app.post("/api/classify", response_model=ClassifyResponse, tags=["Classification"])
-async def classify_base64(request: ClassifyRequest, user: Optional[UserInfo] = Depends(optional_auth)):
+async def classify_base64(request: ClassifyRequest, user: UserInfo = Depends(verify_token)):
     """
     Classify face from base64 encoded image.
-    Authentication is optional but recommended.
+    Requires authentication with bearer token.
     """
     if not MODEL_LOADED:
         raise HTTPException(status_code=503, detail="Model not loaded")
@@ -426,9 +440,14 @@ async def classify_base64(request: ClassifyRequest, user: Optional[UserInfo] = D
         classes = svc.classes_
         prob_dict = {str(cls): round(float(prob), 4) for cls, prob in zip(classes, probabilities)}
         
+        grant_access = False
+        if prediction == user.username:
+            grant_access = True
+
         return ClassifyResponse(
             success=True,
             prediction=str(prediction),
+            grant_access=grant_access,
             confidence=round(float(probabilities.max()), 4),
             probabilities=prob_dict
         )
@@ -439,10 +458,10 @@ async def classify_base64(request: ClassifyRequest, user: Optional[UserInfo] = D
         return ClassifyResponse(success=False, error=f"Processing error: {str(e)}")
 
 @app.post("/api/classify/file", response_model=ClassifyResponse, tags=["Classification"])
-async def classify_file(file: UploadFile = File(...), user: Optional[UserInfo] = Depends(optional_auth)):
+async def classify_file(file: UploadFile = File(...), user: UserInfo = Depends(verify_token)):
     """
     Classify face from uploaded image file.
-    Authentication is optional but recommended.
+    Requires authentication with bearer token.
     """
     if not MODEL_LOADED:
         raise HTTPException(status_code=503, detail="Model not loaded")
@@ -475,9 +494,14 @@ async def classify_file(file: UploadFile = File(...), user: Optional[UserInfo] =
         classes = svc.classes_
         prob_dict = {str(cls): round(float(prob), 4) for cls, prob in zip(classes, probabilities)}
         
+        grant_access = False
+        if prediction == user.username:
+            grant_access = True
+
         return ClassifyResponse(
             success=True,
             prediction=str(prediction),
+            grant_access=grant_access,
             confidence=round(float(probabilities.max()), 4),
             probabilities=prob_dict
         )

@@ -42,6 +42,7 @@ class ClassifyRequest(BaseModel):
 class ClassifyResponse(BaseModel):
     success: bool
     prediction: Optional[str] = None
+    grant_access: bool = False
     confidence: Optional[float] = None
     probabilities: Optional[dict] = None
     error: Optional[str] = None
@@ -73,14 +74,42 @@ async def model_info():
 # Authentication Endpoints
 # ---------------------------
 
-@router.post("/login", response_model=Token)
-async def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends()):
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@router.post("/login")
+async def login_for_access_token(request: LoginRequest):
     """
-    Login to get JWT access token.
+    Login to get JWT access token (accepts JSON).
     
     Demo credentials:
     - Username: admin, Password: admin123
-    - Username: user, Password: user123
+    - Username: Hizkia, Password: Hizkia123
+    """
+    user = authenticate_user(fake_users_db, request.username, request.password)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": user.username}, expires_delta=access_token_expires
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.post("/login/form", response_model=Token)
+async def login_for_access_token_form(form_data: OAuth2PasswordRequestForm = Depends()):
+    """
+    Login to get JWT access token (form data - for Swagger UI).
+    
+    Demo credentials:
+    - Username: admin, Password: admin123
+    - Username: Hizkia, Password: Hizkia123
     """
     user = authenticate_user(fake_users_db, form_data.username, form_data.password)
     if not user:
@@ -109,14 +138,14 @@ async def read_users_me(current_user: User = Depends(get_current_active_user)):
 @router.post("/classify", response_model=ClassifyResponse)
 async def classify_image(
     request: ClassifyRequest,
-    current_user: Optional[User] = Depends(get_current_user)
+    current_user: User = Depends(get_current_active_user)
 ):
     """
     Classify a face image.
     
     - **image**: Base64 encoded image string
     
-    Authentication is optional but provides additional features for authenticated users.
+    Requires authentication with bearer token.
     """
     try:
         # Decode base64 image
@@ -124,6 +153,12 @@ async def classify_image(
         
         # Classify
         result = classify_image_core(image)
+        
+        # Add grant_access field
+        grant_access = False
+        if result.get("success") and result.get("prediction") == current_user.username:
+            grant_access = True
+        result["grant_access"] = grant_access
         
         return ClassifyResponse(**result)
         
@@ -136,14 +171,14 @@ async def classify_image(
 @router.post("/classify/file", response_model=ClassifyResponse)
 async def classify_image_file(
     file: UploadFile = File(...),
-    current_user: Optional[User] = Depends(get_current_user)
+    current_user: User = Depends(get_current_active_user)
 ):
     """
     Classify a face image from uploaded file.
     
     - **file**: Image file (JPEG, PNG, etc.)
     
-    Authentication is optional.
+    Requires authentication with bearer token.
     """
     try:
         # Read file contents
@@ -161,6 +196,12 @@ async def classify_image_file(
         
         # Classify
         result = classify_image_core(img_rgb)
+        
+        # Add grant_access field
+        grant_access = False
+        if result.get("success") and result.get("prediction") == current_user.username:
+            grant_access = True
+        result["grant_access"] = grant_access
         
         return ClassifyResponse(**result)
         

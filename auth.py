@@ -68,11 +68,115 @@ fake_users_db = {
         "disabled": False,
         "role": "admin"
     },
-    "user": {
-        "username": "user",
-        "full_name": "Demo User",
-        "email": "user@kelompok5.com",
-        "hashed_password": hash_password("user123"),
+    "Adib": {
+        "username": "Adib",
+        "full_name": "Adib",
+        "email": "adib@kelompok5.com",
+        "hashed_password": hash_password("Adib123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Ashrul": {
+        "username": "Ashrul",
+        "full_name": "Ashrul",
+        "email": "ashrul@kelompok5.com",
+        "hashed_password": hash_password("Ashrul123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Fabian": {
+        "username": "Fabian",
+        "full_name": "Fabian",
+        "email": "fabian@kelompok5.com",
+        "hashed_password": hash_password("Fabian123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Fiera": {
+        "username": "Fiera",
+        "full_name": "Fiera",
+        "email": "fiera@kelompok5.com",
+        "hashed_password": hash_password("Fiera123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Luqman": {
+        "username": "Luqman",
+        "full_name": "Luqman",
+        "email": "luqman@kelompok5.com",
+        "hashed_password": hash_password("Luqman123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Rifqi": {
+        "username": "Rifqi",
+        "full_name": "Rifqi",
+        "email": "rifqi@kelompok5.com",
+        "hashed_password": hash_password("Rifqi123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Valentina": {
+        "username": "Valentina",
+        "full_name": "Valentina",
+        "email": "valentina@kelompok5.com",
+        "hashed_password": hash_password("Valentina123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Adri": {
+        "username": "Adri",
+        "full_name": "Adri",
+        "email": "adri@kelompok5.com",
+        "hashed_password": hash_password("Adri123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Dika": {
+        "username": "Dika",
+        "full_name": "Dika",
+        "email": "dika@kelompok5.com",
+        "hashed_password": hash_password("Dika123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Ferdyan": {
+        "username": "Ferdyan",
+        "full_name": "Ferdyan",
+        "email": "ferdyan@kelompok5.com",
+        "hashed_password": hash_password("Ferdyan123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Hizkia": {
+        "username": "Hizkia",
+        "full_name": "Hizkia",
+        "email": "hizkia@kelompok5.com",
+        "hashed_password": hash_password("Hizkia123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Nabel": {
+        "username": "Nabel",
+        "full_name": "Nabel",
+        "email": "nabel@kelompok5.com",
+        "hashed_password": hash_password("Nabel123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Satria": {
+        "username": "Satria",
+        "full_name": "Satria",
+        "email": "satria@kelompok5.com",
+        "hashed_password": hash_password("Satria123"),
+        "disabled": False,
+        "role": "user"
+    },
+    "Zaki": {
+        "username": "Zaki",
+        "full_name": "Zaki",
+        "email": "zaki@kelompok5.com",
+        "hashed_password": hash_password("Zaki123"),
         "disabled": False,
         "role": "user"
     }
