@@ -52,9 +52,7 @@ COPY classifier.py /app/
 COPY api_routes.py /app/
 COPY gradio_ui.py /app/
 COPY app.py /app/
-COPY pipeline_C1.pkl /app/
-COPY pipeline_C5.pkl /app/
-COPY pipeline_C10.pkl /app/
+COPY pipeline_notebook.pkl /app/
 
 # Create user
 RUN useradd -m -u 1000 user && chown -R user:user /app
