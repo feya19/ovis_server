@@ -10,7 +10,7 @@ import os
 DWT_DECOMPOSITION_LEVEL = 2
 ROI_SIZE = (128, 128)
 USE_ALL_SUBBANDS = True
-MODEL_PATH = "pipeline_C1.pkl"
+MODEL_PATH = "pipeline_notebook.pkl"
 DLIB_LANDMARKS = "shape_predictor_68_face_landmarks.dat"
 INCLUDE_EYES = False
 

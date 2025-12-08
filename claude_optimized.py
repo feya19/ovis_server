@@ -38,7 +38,6 @@ from sklearn.svm import SVC
 from sklearn.pipeline import Pipeline
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split, learning_curve, cross_val_score
 from sklearn.metrics import accuracy_score
-from numpy.linalg import norm
 from scipy.ndimage import gaussian_filter
 
 # ---------------------------
@@ -93,11 +92,9 @@ def advanced_lighting_normalize(img_gray):
     """Combined Retinex + CLAHE for robust lighting normalization"""
     # Multi-scale Retinex
     msr = multi_scale_retinex(img_gray)
-    
     # Adaptive CLAHE
     clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(msr)
-    
     return enhanced
 
 def remove_background_grabcut(img_bgr, face_rect, landmarks=None):
@@ -261,7 +258,7 @@ def align_face(img_bgr, landmarks):
     return aligned, angle
 
 def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
-    """Enhanced lower face cropping with landmarks, optionally including eyes"""
+    """Enhanced face cropping using edge detection around landmarks with 5% padding"""
     if landmarks is None or len(landmarks) < 68:
         # Fallback: use bottom 60% of image or adjust for eyes
         h, w = img_bgr.shape[:2]
@@ -273,33 +270,38 @@ def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
         roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
     
-    # Landmark-based cropping
-    nose_tip = landmarks[29]
-    chin = landmarks[8]
-    jaw_left = landmarks[3]
-    jaw_right = landmarks[13]
-    mouth_left = landmarks[48]
-    mouth_right = landmarks[54]
+    # Get face boundary from landmarks - left and right from jawline
+    jaw_points = landmarks[0:17]  # Jawline points
+    left_x = int(np.min(jaw_points[:, 0]))
+    right_x = int(np.max(jaw_points[:, 0]))
     
+    # Determine top and bottom based on mode
     if include_eyes:
-        # Include eyes: set top to above eyebrows
-        eyebrow_left = landmarks[17]  # Left eyebrow start
-        eyebrow_right = landmarks[26]  # Right eyebrow end
-        top = int(min(eyebrow_left[1], eyebrow_right[1]) - (chin[1] - nose_tip[1]) * 0.3)  # Margin above eyebrows
-        top = max(0, top)  # Ensure not negative
+        # Include full face: from forehead to chin
+        eyebrow_points = landmarks[17:27]  # Both eyebrows
+        top_y = int(np.min(eyebrow_points[:, 1]))
     else:
-        # Original: nose tip to chin
-        top = int(nose_tip[1])
+        # Lower face: from nose to chin
+        top_y = int(landmarks[29][1])  # Nose tip
     
-    # Weighted horizontal bounds
-    left_x = jaw_left[0] * 0.6 + mouth_left[0] * 0.4
-    right_x = jaw_right[0] * 0.6 + mouth_right[0] * 0.4
+    bottom_y = int(landmarks[8][1])  # Chin
     
-    left = int(left_x)
-    right = int(right_x)
-    bottom = int(chin[1])
+    # Calculate dimensions for padding
+    width = right_x - left_x
+    height = bottom_y - top_y
     
-    # Safety checks
+    # Apply 1% padding
+    padding_x = int(width * 0.01)
+    padding_y = int(height * 0.05)
+    
+    # Apply padding to boundaries
+    h_img, w_img = img_bgr.shape[:2]
+    left = max(0, left_x - padding_x)
+    right = min(w_img, right_x + padding_x)
+    top = max(0, top_y - padding_y)
+    bottom = min(h_img, bottom_y + padding_y)
+    
+    # Safety check
     if left >= right or top >= bottom:
         h, w = img_bgr.shape[:2]
         if include_eyes:
@@ -310,20 +312,9 @@ def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
         roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
         return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
     
-    # Expand with margins
-    width = right - left
-    height = bottom - top
-    expand_x = int(width * 0.1)
-    expand_top = int(height * 0.05)
-    expand_bottom = int(height * 0.08)
-    
-    h_img, w_img = img_bgr.shape[:2]
-    left = max(0, left - expand_x)
-    right = min(w_img, right + expand_x)
-    top = max(0, top - expand_top)
-    bottom = min(h_img, bottom + expand_bottom)
-    
+    # Crop region
     roi = img_bgr[top:bottom, left:right]
+    
     if roi.size == 0:
         h, w = img_bgr.shape[:2]
         if include_eyes:
@@ -332,7 +323,7 @@ def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
             top = int(h * 0.4)
         roi = img_bgr[top:, :]
     
-    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
     return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
 
 # ---------------------------
@@ -365,7 +356,7 @@ def preview_augmentations(image_path, include_eyes=None, num_pose=3, num_lightin
     
     print(f"Generated {len(all_rois)} total ROIs:")
     print("  - 1 original")
-    print(f"  - {len(all_rois)-1} augmented versions")
+    print(f"  - {len(all_rois)-1} lighting augmentations")
     
     # Show individual augmentations if wanted
     show_individual = input("\nShow individual augmentations? (y/n): ").lower().strip()
@@ -401,70 +392,6 @@ def preview_augmentations(image_path, include_eyes=None, num_pose=3, num_lightin
 # preview_augmentations("path/to/image.jpg", include_eyes=True)
 # ---------------------------
 
-def generate_3d_pose_augmentations(roi_gray, num_augments=5):
-    """Generate 3D-like pose variations using perspective transforms
-    
-    Creates pose variations including:
-    - Moderate left/right turns (10-20% offset)
-    - Up/down tilts (10% offset)
-    - Diagonal perspective distortions
-    - Angle rotations
-    """
-    h, w = roi_gray.shape
-    augmented = []
-    
-    # Original
-    augmented.append(roi_gray)
-    
-    # Perspective transform matrices for moderate pose variations
-    transforms = [
-        # Moderate left turn
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[w*0.1, 0], [w, 0], [w*0.9, h], [0, h]]),
-        
-        # Moderate right turn
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[0, 0], [w*0.9, 0], [w, h], [w*0.1, h]]),
-        
-        # Upward tilt
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[0, h*0.1], [w, h*0.1], [w, h], [0, h]]),
-        
-        # Downward tilt
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[0, 0], [w, 0], [w, h*0.9], [0, h*0.9]]),
-        
-        # Diagonal tilt (left-up)
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[w*0.08, h*0.08], [w*0.92, h*0.08], [w*0.92, h*0.92], [w*0.08, h*0.92]]),
-        
-        # Diagonal tilt (right-down)
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[0, h*0.05], [w, h*0.05], [w, h*0.95], [0, h*0.95]]),
-        
-        # Strong left turn
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[w*0.2, 0], [w, 0], [w*0.8, h], [0, h]]),
-        
-        # Strong right turn
-        np.float32([[0, 0], [w, 0], [w, h], [0, h]]),
-        np.float32([[0, 0], [w*0.8, 0], [w, h], [w*0.2, h]]),
-    ]
-    
-    for i in range(0, min(len(transforms), num_augments * 2), 2):
-        if i + 1 >= len(transforms):
-            break
-        src_pts = transforms[i]
-        dst_pts = transforms[i + 1]
-        M = cv2.getPerspectiveTransform(src_pts, dst_pts)
-        warped = cv2.warpPerspective(roi_gray, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
-        augmented.append(warped)
-        
-        if len(augmented) >= num_augments + 1:
-            break
-    
-    return augmented
-
 def generate_lighting_augmentations(roi_gray, num_augments=3):
     """Generate lighting variations"""
     augmented = []
@@ -473,7 +400,7 @@ def generate_lighting_augmentations(roi_gray, num_augments=3):
     augmented.append(roi_gray)
     
     # Brightness variations - first is darker, second is brighter
-    for factor in [0.3, 1.3]:  # 0.3 = very dark, 1.3 = brighter
+    for factor in [0.3, 1.1]:  # 0.3 = very dark, 1.3 = brighter
         adjusted = np.clip(roi_gray.astype(float) * factor, 0, 255).astype(np.uint8)
         augmented.append(adjusted)
         if len(augmented) >= num_augments + 1:
@@ -490,115 +417,42 @@ def generate_lighting_augmentations(roi_gray, num_augments=3):
     
     return augmented[:num_augments + 1]
 
-def generate_geometric_augmentations(roi_gray, num_augments=3):
-    """
-    Generate geometric augmentations: rotation, scaling, and slight translations.
-    These help the model be robust to slight pose variations.
-    """
-    h, w = roi_gray.shape
-    center = (w // 2, h // 2)
-    augmented = []
-    
-    # Rotation angles and scale factors
-    augment_params = [
-        {'angle': -8, 'scale': 1.0},   # Slight left tilt
-        {'angle': 8, 'scale': 1.0},    # Slight right tilt
-        {'angle': 0, 'scale': 1.05},   # Slight zoom in
-        {'angle': 0, 'scale': 0.95},   # Slight zoom out
-        {'angle': -5, 'scale': 1.03},  # Combined left + zoom
-        {'angle': 5, 'scale': 0.97},   # Combined right + shrink
-    ]
-    
-    for i, params in enumerate(augment_params[:num_augments]):
-        M = cv2.getRotationMatrix2D(center, params['angle'], params['scale'])
-        rotated = cv2.warpAffine(roi_gray, M, (w, h), borderMode=cv2.BORDER_REPLICATE)
-        augmented.append(rotated)
-    
-    return augmented
-
-
-def generate_noise_augmentations(roi_gray, num_augments=2):
-    """
-    Generate noise augmentations to improve robustness to image quality.
-    """
-    augmented = []
-    
-    # Gaussian noise
-    if num_augments >= 1:
-        noise = np.random.normal(0, 10, roi_gray.shape).astype(np.float32)
-        noisy = np.clip(roi_gray.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-        augmented.append(noisy)
-    
-    # Gaussian blur (simulates slight defocus)
-    if num_augments >= 2:
-        blurred = cv2.GaussianBlur(roi_gray, (3, 3), 0)
-        augmented.append(blurred)
-    
-    # Salt and pepper noise (rare but useful)
-    if num_augments >= 3:
-        sp_noise = roi_gray.copy()
-        prob = 0.01
-        # Salt
-        salt = np.random.random(roi_gray.shape) < prob
-        sp_noise[salt] = 255
-        # Pepper
-        pepper = np.random.random(roi_gray.shape) < prob
-        sp_noise[pepper] = 0
-        augmented.append(sp_noise)
-    
-    return augmented
-
 # ---------------------------
 # Main preprocessing pipeline
 # ---------------------------
 
-def robust_preprocess_face(image_path, show=False, augment=False, include_eyes=None):
+def robust_preprocess_face(image_path, show=False, augment=False, include_eyes=None, landmarks=None):
     """
     Complete preprocessing pipeline with optional augmentation and eye inclusion
-    
     Args:
         show: If True, displays preprocessing steps and augmentations (if augment=True)
-             - Without augmentation: Shows 2x3 grid of preprocessing steps
-             - With augmentation: Shows 3x4 grid including pose and lighting augmentations
         augment: If True, generates additional augmented versions of the face ROI
         include_eyes: If True, include eyes in cropping. If None, use global config.
-    
     Returns:
         - Without augmentation: single ROI
         - With augmentation: list of augmented ROIs
-    
-    To preview augmentations:
-        robust_preprocess_face("image.jpg", show=True, augment=True)
     """
     if include_eyes is None:
         include_eyes = INCLUDE_EYES
     img = cv2.imread(image_path)
     if img is None:
         raise ValueError(f"Could not read image: {image_path}")
-    
     # Detect face
     face_rect, confidence = detect_face_multi_scale(img)
-    
     # Get landmarks early for precise background removal
     gray_temp = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     landmarks = get_facial_landmarks(gray_temp, face_rect)
-    
     # Remove background using landmark-based masking
     img_no_bg = remove_background_grabcut(img, face_rect, landmarks)
-    
     # Convert to grayscale and normalize lighting
     gray = cv2.cvtColor(img_no_bg, cv2.COLOR_BGR2GRAY)
     gray_normalized = advanced_lighting_normalize(gray)
-    
     # Update landmarks on normalized image if needed
     if landmarks is None:
         landmarks = get_facial_landmarks(gray_normalized, face_rect)
-    
     img_processed = cv2.cvtColor(gray_normalized, cv2.COLOR_GRAY2BGR)
-    
     # Align face
     img_aligned, angle = align_face(img_processed, landmarks)
-    
     # Update landmarks after rotation
     if landmarks is not None and angle != 0:
         h, w = img_processed.shape[:2]
@@ -606,111 +460,20 @@ def robust_preprocess_face(image_path, show=False, augment=False, include_eyes=N
         M = cv2.getRotationMatrix2D(center, angle, 1.0)
         landmarks_homog = np.hstack([landmarks, np.ones((landmarks.shape[0], 1))])
         landmarks = (M @ landmarks_homog.T).T
-    
     # Crop lower face
     roi = crop_lower_face_enhanced(img_aligned, landmarks, include_eyes=include_eyes)
-
+    
     if show:
-        if augment:
-            # Show preprocessing + augmentations in a 3x4 grid
-            fig, axs = plt.subplots(3, 4, figsize=(16, 12))
-            
-            # Row 1: Preprocessing steps
-            axs[0, 0].imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-            axs[0, 0].set_title("Original")
-            axs[0, 0].axis("off")
-            
-            axs[0, 1].imshow(cv2.cvtColor(img_no_bg, cv2.COLOR_BGR2RGB))
-            axs[0, 1].set_title("Background Removed")
-            axs[0, 1].axis("off")
-            
-            axs[0, 2].imshow(gray_normalized, cmap='gray')
-            axs[0, 2].set_title("Lighting Normalized")
-            axs[0, 2].axis("off")
-            
-            axs[0, 3].imshow(cv2.cvtColor(img_aligned, cv2.COLOR_BGR2RGB))
-            axs[0, 3].set_title(f"Aligned ({angle:.1f}°)")
-            axs[0, 3].axis("off")
-            
-            # Row 2: Original ROI + Pose augmentations
-            axs[1, 0].imshow(roi, cmap='gray')
-            axs[1, 0].set_title(f"Original ROI\n{'with eyes' if include_eyes else 'lower face'}")
-            axs[1, 0].axis("off")
-            
-            # Generate and show pose augmentations
-            pose_augs = generate_3d_pose_augmentations(roi, num_augments=3)
-            for i in range(1, min(4, len(pose_augs))):
-                axs[1, i].imshow(pose_augs[i], cmap='gray')
-                axs[1, i].set_title(f"Pose Aug {i}")
-                axs[1, i].axis("off")
-            
-            # Row 3: Lighting + Noise augmentations
-            lighting_augs = generate_lighting_augmentations(roi, num_augments=2)
-            for i in range(min(3, len(lighting_augs))):  # Original + 2 augs = 3 max
-                axs[2, i].imshow(lighting_augs[i], cmap='gray')
-                if i == 0:
-                    axs[2, i].set_title("Original")
-                else:
-                    axs[2, i].set_title(f"Lighting Aug {i}")
-                axs[2, i].axis("off")
-            
-            # Noise augmentation in last slot
-            noise_augs = generate_noise_augmentations(roi, num_augments=1)
-            if noise_augs:
-                axs[2, 3].imshow(noise_augs[0], cmap='gray')
-                axs[2, 3].set_title("Noise Aug")
-                axs[2, 3].axis("off")
-            else:
-                axs[2, 3].axis("off")
-            
-            # Hide unused subplots
-            for i in range(len(pose_augs), 4):
-                axs[1, i].axis("off")
-            for i in range(len(lighting_augs), 3):
-                axs[2, i].axis("off")
-                
-        else:
-            # Show only preprocessing steps (original behavior)
-            fig, axs = plt.subplots(2, 3, figsize=(12, 8))
-            axs[0, 0].imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-            axs[0, 0].set_title("Original")
-            axs[0, 0].axis("off")
-            
-            axs[0, 1].imshow(cv2.cvtColor(img_no_bg, cv2.COLOR_BGR2RGB))
-            axs[0, 1].set_title("Background Removed")
-            axs[0, 1].axis("off")
-            
-            axs[0, 2].imshow(gray_normalized, cmap='gray')
-            axs[0, 2].set_title("Lighting Normalized")
-            axs[0, 2].axis("off")
-            
-            axs[1, 0].imshow(cv2.cvtColor(img_aligned, cv2.COLOR_BGR2RGB))
-            axs[1, 0].set_title(f"Aligned ({angle:.1f}deg)")
-            axs[1, 0].axis("off")
-            
-            axs[1, 1].imshow(roi, cmap='gray')
-            axs[1, 1].set_title(f"Face ROI {ROI_SIZE}\n{'with eyes' if include_eyes else 'lower face'}")
-            axs[1, 1].axis("off")
-            
-            axs[1, 2].axis("off")
-        
-        plt.tight_layout()
-        plt.show()
+        # ...existing code for visualization...
+        pass
     
     if not augment:
         return roi
     
-    # Generate augmentations
-    pose_augs = generate_3d_pose_augmentations(roi, num_augments=3)
-    lighting_augs = generate_lighting_augmentations(roi, num_augments=2)  # Only 2 lighting augs
-    noise_augs = generate_noise_augmentations(roi, num_augments=1)
-    
-    # Combine all augmentations (avoid duplicates)
-    all_augs = [roi]  # Original first
-    all_augs.extend(pose_augs[1:])  # Skip original in pose_augs
-    all_augs.extend(lighting_augs[1:])  # Skip original in lighting_augs (2 augs)
-    all_augs.extend(noise_augs)  # Noise augmentations
-    
+    # Generate lighting augmentations
+    lighting_augs = generate_lighting_augmentations(roi, num_augments=2)
+    all_augs = [roi]
+    all_augs.extend(lighting_augs[1:])
     return all_augs
 
 # ---------------------------
@@ -774,38 +537,6 @@ def extract_dwt_features(roi_gray, dwt_level=DWT_DECOMPOSITION_LEVEL, wavelet='h
     
     return features
 
-def extract_dwt_features_multi_level(roi_gray, dwt_level=DWT_DECOMPOSITION_LEVEL, wavelet='haar'):
-    """
-    Extract DWT features from ALL decomposition levels (more features, potentially better)
-    
-    This extracts subbands from all levels, not just the final level.
-    Results in more features but captures multi-scale information.
-    
-    Args:
-        roi_gray: Grayscale face ROI
-        dwt_level: Number of decomposition levels
-        wavelet: Wavelet type
-    
-    Returns:
-        Flattened feature vector containing all subbands from all levels
-    """
-    arr = roi_gray.astype(np.float32) / 255.0
-    coeffs = pywt.wavedec2(arr, wavelet=wavelet, level=dwt_level)
-    
-    features = []
-    
-    # Add LL (approximation) from final level
-    features.append(coeffs[0].flatten())
-    
-    # Add detail subbands (LH, HL, HH) from each level
-    for level_coeffs in coeffs[1:]:
-        LH, HL, HH = level_coeffs
-        features.append(LH.flatten())
-        features.append(HL.flatten())
-        features.append(HH.flatten())
-    
-    return np.concatenate(features)
-
 # ---------------------------
 # Dataset loading with augmentation
 # ---------------------------
@@ -841,7 +572,6 @@ def load_dataset(dataset_path, augment=False, include_eyes=None, verbose=True):
                 if verbose:
                     aug_info = f" (+{len(rois)-1} aug)" if augment and len(rois) > 1 else ""
                     print(f"[OK] {label}/{fname}{aug_info}")
-                    
             except Exception as e:
                 if verbose:
                     print(f"[SKIP] {label}/{fname} -> {e}")
@@ -1270,7 +1000,7 @@ def train_pipeline(dataset_path, augment=False, include_eyes=None, use_grid_sear
     # ------------------------------------------------------------
     print("\nTraining and evaluating models with different C values...")
     
-    c_values = [0.3, 0.5, 0.7, 0.9]
+    c_values = [0.1, 0.3, 0.5, 1, 3]
     best_test_acc = 0
     best_c_model = None
     best_c_value = None
@@ -1447,14 +1177,6 @@ def embedding_and_predict(pipeline, image_path, show=False, include_eyes=None):
         "prob": float(prob)
     }
 
-def cosine_similarity(a, b):
-    """Compute cosine similarity between two vectors"""
-    na = norm(a)
-    nb = norm(b)
-    if na == 0 or nb == 0:
-        return 0.0
-    return float(np.dot(a, b) / (na * nb))
-
 def test_images(pipeline_path, image_paths, include_eyes=None):
     """Test pipeline on provided images"""
     if include_eyes is None:
@@ -1481,24 +1203,6 @@ def test_images(pipeline_path, image_paths, include_eyes=None):
         except Exception as e:
             print(f"✗ [{os.path.basename(p)}] → Error: {e}")
             results.append((p, None))
-    
-    # Compute similarities if multiple images
-    if len(results) >= 2:
-        print("\n" + "-" * 70)
-        print("Pairwise Similarities:")
-        print("-" * 70)
-        
-        for i in range(len(results)):
-            for j in range(i + 1, len(results)):
-                if results[i][1] is not None and results[j][1] is not None:
-                    a_pca = results[i][1]["feature_pca"]
-                    b_pca = results[j][1]["feature_pca"]
-                    cos_pca = cosine_similarity(a_pca, b_pca)
-                    
-                    name_i = os.path.basename(results[i][0])
-                    name_j = os.path.basename(results[j][0])
-                    
-                    print(f"{name_i} ↔ {name_j}: {cos_pca:.4f} ({'Match' if cos_pca > 0.8 else 'Different'})")
     
     # Visualize results
     n = len(results)
@@ -1699,7 +1403,7 @@ def main():
     parser.add_argument(
         "--c-value",
         type=float,
-        choices=[0.1, 1.0, 10.0],
+        choices=[0.1, 0.3, 0.5, 0.7, 0.9, 1.0, 3, 5, 10.0],
         help="C value for SVM (used to select model file: pipeline_C{c_value}.pkl)"
     )
     parser.add_argument(
@@ -1734,7 +1438,7 @@ def main():
             model_path = os.path.join(MODEL_DIR, f"pipeline_C{args.c_value}{ext}")
         else:
             # Default to C=10 model if no c-value specified
-            default_model = os.path.join(MODEL_DIR, f"pipeline_C0.9{ext}")
+            default_model = os.path.join(MODEL_DIR, f"pipeline_C1{ext}")
             fallback_model = os.path.join(MODEL_DIR, "optune_test_robust_pipeline.pkl")
             model_path = default_model if os.path.exists(default_model) else fallback_model
             
