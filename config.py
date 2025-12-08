@@ -24,5 +24,6 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 30
 # ---------------------------
 # Server Configuration
 # ---------------------------
+MAX_MEGAPIXELS = 2.5
 HOST = "0.0.0.0"
 PORT = 7860

@@ -211,14 +211,16 @@ def crop_lower_face_enhanced(img_bgr: np.ndarray, landmarks, include_eyes=False)
 # ---------------------------
 
 def extract_dwt_features(roi_gray: np.ndarray, dwt_level=DWT_DECOMPOSITION_LEVEL, wavelet="haar", use_all_subbands=USE_ALL_SUBBANDS) -> np.ndarray:
-    """Ekstraksi fitur DWT (LL + LH + HL + HH)."""
+    """Ekstraksi fitur DWT (semua subband dari semua level)."""
     arr = roi_gray.astype(np.float32) / 255.0
     coeffs = pywt.wavedec2(arr, wavelet=wavelet, level=dwt_level)
-    ll = coeffs[0]
-    if not use_all_subbands:
-        return ll.flatten()
-    lh, hl, hh = coeffs[1]
-    return np.concatenate([ll.flatten(), lh.flatten(), hl.flatten(), hh.flatten()])
+    all_coeffs = []
+    for coeff in coeffs:
+        if isinstance(coeff, tuple):
+            all_coeffs.extend(coeff)
+        else:
+            all_coeffs.append(coeff)
+    return np.concatenate([c.flatten() for c in all_coeffs])
 
 
 # ---------------------------

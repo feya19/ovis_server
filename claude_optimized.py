@@ -1,1458 +1,1592 @@
-#!/usr/bin/env python3
-"""
-Enhanced Face Recognition System with 3D-like Augmentation
-===========================================================
+# ---
+# jupyter:
+#   jupytext:
+#     text_representation:
+#       extension: .py
+#       format_name: percent
+#       format_version: '1.3'
+#       jupytext_version: 1.18.1
+#   kernelspec:
+#     display_name: Python 3
+#     language: python
+#     name: python3
+# ---
 
-Key Improvements:
-1. Advanced background removal (GrabCut + morphological operations)
-2. 3D-like pose augmentation using perspective transforms
-3. Robust lighting normalization (Retinex-based + adaptive histogram equalization)
-4. Multi-scale face detection with quality filtering
-5. Enhanced preprocessing pipeline
-6. Maintains original DWT->PCA->SVM architecture
+# %% [markdown]
+# # 1. Notebook Setup & Imports
 
-Usage:
-    Train with augmentation:
-        python claude_optimized.py --mode train --dataset dataset --augment
-    Train without augmentation:
-        python claude_optimized.py --mode train --dataset dataset
-    Test:
-        python claude_optimized.py --mode test --images img1.jpg img2.jpg
-    Preview augmentations:
-        python claude_optimized.py --mode preview --preview img.jpg --include-eyes
-"""
+# %%
+# Global imports, plotting defaults, and path configuration
 
 import os
-import argparse
-from datetime import datetime
+
+import random
+
+from pathlib import Path
+
+from collections import defaultdict, Counter
+
+
+
 import cv2
+
 import dlib
-import numpy as np
-import pywt
-import joblib
+
 import h5py
+
+import joblib
+
 import matplotlib.pyplot as plt
+
+import numpy as np
+
+import pandas as pd
+
+import pywt
+
+import seaborn as sns
+
+
+
 from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
+
+from sklearn.metrics import (
+
+    accuracy_score,
+
+    balanced_accuracy_score,
+
+    classification_report,
+
+    confusion_matrix,
+
+    precision_recall_fscore_support,
+
+    )
+
+from sklearn.model_selection import GridSearchCV, train_test_split
+
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split, learning_curve, cross_val_score
-from sklearn.metrics import accuracy_score
-from scipy.ndimage import gaussian_filter
 
-# ---------------------------
-# Configuration
-# ---------------------------
-DWT_DECOMPOSITION_LEVEL = 2
+from sklearn.preprocessing import StandardScaler
+
+from sklearn.svm import SVC
+
+
+
+# Reproducibility & plotting style
+
+np.random.seed(42)
+
+random.seed(42)
+
+sns.set_theme(style="whitegrid")
+
+plt.rcParams.update({
+
+    "figure.figsize": (8, 5),
+
+    "axes.titlesize": 14,
+
+    "axes.labelsize": 12,
+
+})
+
+
+
+# Path configuration relative to the notebook location
+
+ROOT_DIR = Path("..").resolve()
+
+DATASET_DIR = ROOT_DIR / "ti3c_256"
+
+TEST_DIR = ROOT_DIR / "test_kelas"
+
+MODEL_DIR = ROOT_DIR / "models"
+
+MODEL_PATH = MODEL_DIR / "pipeline_notebook.pkl"
+
+SHAPE_PREDICTOR_PATH = ROOT_DIR / "shape_predictor_68_face_landmarks.dat"
+
+
+
+# Shared preprocessing configuration
+
 ROI_SIZE = (128, 128)
-USE_ALL_SUBBANDS = True 
-MODEL_DIR = "models"
-PICKLE_FN = os.path.join(MODEL_DIR, "pipeline.pkl")
-H5_FN = os.path.join(MODEL_DIR, "pipeline.h5")
 
-DLIB_LANDMARKS = "shape_predictor_68_face_landmarks.dat"
-INCLUDE_EYES = False  # Set to True to include eyes in face cropping
+DWT_DECOMPOSITION_LEVEL = 2
 
-os.makedirs(MODEL_DIR, exist_ok=True)
+USE_ALL_SUBBANDS = True
 
-# ---------------------------
-# Initialize detectors
-# ---------------------------
-if not os.path.exists(DLIB_LANDMARKS):
-    print(f"[WARN] Missing {DLIB_LANDMARKS}. Will use Haar Cascade only.")
-    shape_predictor = None
+MAX_SAMPLES_PER_CLASS = 84  # Limit per class to keep demos fast
+
+ENABLE_AUGMENTATION = True  # Gunakan augmentasi pencahayaan untuk training
+
+AUGMENTATIONS_PER_SAMPLE = 2  # Jumlah variasi tambahan per citra (selain asli)
+
+RANDOM_STATE = 42
+
+
+
+# Ensure output directories exist
+
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+
+
+print(f"Root dir : {ROOT_DIR}")
+
+print(f"Dataset  : {DATASET_DIR} ({'ada' if DATASET_DIR.exists() else 'tidak ada'})")
+
+print(f"Model    : {MODEL_PATH} ({'ada' if MODEL_PATH.exists() else 'tidak ada'})")
+
+print(f"Predictor: {SHAPE_PREDICTOR_PATH} ({'ada' if SHAPE_PREDICTOR_PATH.exists() else 'tidak ada'})")
+
+
+# %% [markdown]
+# # 2. Helper Utilities for Preprocessing and Metrics
+# Bagian ini mendefinisikan seluruh tahapan pra-pemrosesan beserta metrik PSNR/MSE:
+#
+# Fungsi-fungsi ini akan dipakai ulang di setiap analisis berikutnya.
+
+# %%
+# Detector initialisation
+
+if SHAPE_PREDICTOR_PATH.exists():
+
+    shape_predictor = dlib.shape_predictor(str(SHAPE_PREDICTOR_PATH))
+
 else:
-    shape_predictor = dlib.shape_predictor(DLIB_LANDMARKS)
+
+    shape_predictor = None
+
+    print("[WARN] shape_predictor_68_face_landmarks.dat tidak ditemukan. Akan memakai Haar Cascade saja.")
+
+
 
 hog_detector = dlib.get_frontal_face_detector()
-haar_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
-# ---------------------------
-# Advanced Preprocessing Functions
-# ---------------------------
+haar_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
-def retinex_single_scale(img, sigma):
-    """Single-scale Retinex for illumination normalization"""
-    blurred = gaussian_filter(img.astype(float) + 1.0, sigma=sigma)
-    retinex = np.log10(img.astype(float) + 1.0) - np.log10(blurred)
-    return retinex
 
-def multi_scale_retinex(img_gray, scales=[15, 80, 250]):
-    """Multi-scale Retinex for robust lighting normalization"""
-    retinex = np.zeros_like(img_gray, dtype=float)
+
+
+
+def retinex_single_scale(img: np.ndarray, sigma: float) -> np.ndarray:
+
+    """Single-scale Retinex untuk normalisasi iluminasi."""
+
+    blurred = cv2.GaussianBlur(img.astype(np.float32) + 1.0, (0, 0), sigma)
+
+    return np.log10(img.astype(np.float32) + 1.0) - np.log10(blurred)
+
+
+
+
+
+def multi_scale_retinex(img_gray: np.ndarray, scales=(15, 80, 250)) -> np.ndarray:
+
+    """Multi-scale Retinex (MSR) untuk lighting yang lebih stabil."""
+
+    retinex = np.zeros_like(img_gray, dtype=np.float32)
+
     for sigma in scales:
+
         retinex += retinex_single_scale(img_gray, sigma)
-    retinex = retinex / len(scales)
-    
-    # Normalize to 0-255
+
+    retinex /= float(len(scales))
+
     retinex = (retinex - retinex.min()) / (retinex.max() - retinex.min() + 1e-6)
+
     return (retinex * 255).astype(np.uint8)
 
-def advanced_lighting_normalize(img_gray):
-    """Combined Retinex + CLAHE for robust lighting normalization"""
-    # Multi-scale Retinex
+
+
+
+
+def advanced_lighting_normalize(img_gray: np.ndarray) -> np.ndarray:
+
+    """MSR + CLAHE untuk menormalkan pencahayaan wajah."""
+
     msr = multi_scale_retinex(img_gray)
-    # Adaptive CLAHE
+
     clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(msr)
-    return enhanced
 
-def remove_background_grabcut(img_bgr, face_rect, landmarks=None):
-    """Remove background outside facial landmarks, preserving all details inside
-    
-    Args:
-        img_bgr: Input BGR image
-        face_rect: Face bounding box (x, y, w, h)
-        landmarks: Optional 68-point facial landmarks for precise masking
-    
-    Returns:
-        Image with background removed, all facial details preserved
-    """
+    return clahe.apply(msr)
+
+
+
+
+
+def remove_background_grabcut(img_bgr: np.ndarray, face_rect, landmarks=None) -> np.ndarray:
+
+    """Hilangkan latar belakang di luar wajah untuk fokus pada fitur penting."""
+
     h, w = img_bgr.shape[:2]
-    
-    # If landmarks available, create precise face mask
+
     if landmarks is not None and len(landmarks) >= 68:
-        # Create binary mask from facial landmarks
+
         mask = np.zeros((h, w), np.uint8)
-        
-        # Use face contour points (0-16: jawline) + forehead estimation
-        face_contour = landmarks[0:17].copy()  # Jawline
-        
-        # Add forehead points (estimated from face width and eyebrows)
-        eyebrow_left = landmarks[19]  # Left eyebrow
-        eyebrow_right = landmarks[24]  # Right eyebrow
+
+        face_contour = landmarks[0:17].copy()
+
+        eyebrow_left = landmarks[19]
+
+        eyebrow_right = landmarks[24]
+
         face_width = np.linalg.norm(landmarks[16] - landmarks[0])
-        forehead_height = face_width * 0.6  # Approximate forehead height
-        
-        # Create forehead arc
+
+        forehead_height = face_width * 0.6
+
         forehead_points = []
+
         for i in range(5):
-            t = i / 4.0  # 0 to 1
+
+            t = i / 4.0
+
             x = int(eyebrow_left[0] * (1 - t) + eyebrow_right[0] * t)
+
             y = int(min(eyebrow_left[1], eyebrow_right[1]) - forehead_height * np.sin(t * np.pi))
+
             forehead_points.append([x, y])
-        
-        # Combine jawline with forehead
-        face_outline = np.vstack([
-            face_contour,
-            np.array(forehead_points[::-1])  # Reverse for proper contour
-        ]).astype(np.int32)
-        
-        # Create mask with convex hull - everything inside is kept
+
+        face_outline = np.vstack([face_contour, np.array(forehead_points[::-1])]).astype(np.int32)
+
         hull = cv2.convexHull(face_outline)
+
         cv2.fillConvexPoly(mask, hull, 255)
-        
-        # Expand slightly for safety margin to not cut facial features
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        mask = cv2.dilate(mask, kernel, iterations=1)
-        
-        # Smooth the edges
+
+        mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)), iterations=1)
+
         mask = cv2.GaussianBlur(mask, (5, 5), 0)
-        
-        # Apply mask - keep everything inside, remove outside
-        mask_float = mask.astype(float) / 255.0
-        result = img_bgr * mask_float[:, :, np.newaxis]
-        result = np.clip(result, 0, 255).astype(np.uint8)
-        
-        return result
-    else:
-        # Fallback to rectangle-based approach with GrabCut
-        mask = np.zeros((h, w), np.uint8)
-        bgd_model = np.zeros((1, 65), np.float64)
-        fgd_model = np.zeros((1, 65), np.float64)
-        
-        x, y, fw, fh = face_rect
-        margin_x = int(fw * 0.3)
-        margin_y = int(fh * 0.4)
-        
-        rect = (
-            max(0, x - margin_x),
-            max(0, y - margin_y),
-            min(w - (x - margin_x), fw + 2 * margin_x),
-            min(h - (y - margin_y), fh + 2 * margin_y)
-        )
-        
-        try:
-            cv2.grabCut(img_bgr, mask, rect, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_RECT)
-            mask2 = np.where((mask == 2) | (mask == 0), 0, 1).astype('uint8')
-            
-            # Morphological operations to refine mask
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-            mask2 = cv2.morphologyEx(mask2, cv2.MORPH_CLOSE, kernel)
-            mask2 = cv2.morphologyEx(mask2, cv2.MORPH_OPEN, kernel)
-            
-            # Apply Gaussian blur to soften edges
-            mask2 = cv2.GaussianBlur(mask2.astype(float), (5, 5), 0)
-            
-            result = img_bgr * mask2[:, :, np.newaxis]
-            result = np.clip(result, 0, 255).astype(np.uint8)
-            return result
-        except:
-            return img_bgr
 
-def detect_face_multi_scale(img_bgr):
-    """Multi-scale face detection with quality filtering"""
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    
-    # Try dlib HOG detector first
-    dets = hog_detector(gray, 1)
-    if len(dets) > 0:
-        rect = dets[0]
-        face_rect = (rect.left(), rect.top(), rect.width(), rect.height())
-        confidence = 1.0
-        return face_rect, confidence
-    
-    # Fallback to Haar Cascade with multiple scales
-    faces = haar_cascade.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=5,
-        minSize=(50, 50),
-        flags=cv2.CASCADE_SCALE_IMAGE
+        mask_float = mask.astype(np.float32) / 255.0
+
+        return (img_bgr * mask_float[:, :, None]).astype(np.uint8)
+
+
+
+    x, y, fw, fh = face_rect
+
+    margin_x = int(fw * 0.3)
+
+    margin_y = int(fh * 0.4)
+
+    rect = (
+
+        max(0, x - margin_x),
+
+        max(0, y - margin_y),
+
+        min(w - (x - margin_x), fw + 2 * margin_x),
+
+        min(h - (y - margin_y), fh + 2 * margin_y),
+
     )
-    
-    if len(faces) == 0:
-        raise ValueError("No face detected")
-    
-    # Select largest face
-    face_rect = max(faces, key=lambda r: r[2] * r[3])
-    confidence = 0.8
-    
-    return face_rect, confidence
 
-def get_facial_landmarks(img_gray, face_rect):
-    """Get 68 facial landmarks using dlib"""
-    if shape_predictor is None:
-        return None
-    
-    x, y, w, h = face_rect
-    rect = dlib.rectangle(x, y, x + w, y + h)
-    
+    mask = np.zeros((h, w), np.uint8)
+
+    bgd_model = np.zeros((1, 65), np.float64)
+
+    fgd_model = np.zeros((1, 65), np.float64)
+
     try:
-        shape = shape_predictor(img_gray, rect)
-        landmarks = [(shape.part(i).x, shape.part(i).y) for i in range(68)]
-        return np.array(landmarks)
-    except:
+
+        cv2.grabCut(img_bgr, mask, rect, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_RECT)
+
+        mask2 = np.where((mask == 2) | (mask == 0), 0, 1).astype(np.uint8)
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+
+        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_CLOSE, kernel)
+
+        mask2 = cv2.morphologyEx(mask2, cv2.MORPH_OPEN, kernel)
+
+        mask2 = cv2.GaussianBlur(mask2.astype(np.float32), (5, 5), 0)
+
+        return (img_bgr * mask2[:, :, None]).astype(np.uint8)
+
+    except Exception:
+
+        return img_bgr
+
+
+
+
+
+def detect_face_multi_scale(img_bgr: np.ndarray):
+
+    """Gabungkan deteksi HOG dlib dan Haar cascade."""
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+
+    dets = hog_detector(gray, 1)
+
+    if len(dets) > 0:
+
+        rect = dets[0]
+
+        return (rect.left(), rect.top(), rect.width(), rect.height()), 1.0
+
+    faces = haar_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(50, 50))
+
+    if len(faces) == 0:
+
+        raise ValueError("Tidak ada wajah terdeteksi")
+
+    face_rect = max(faces, key=lambda r: r[2] * r[3])
+
+    return face_rect, 0.8
+
+
+
+
+
+def get_facial_landmarks(img_gray: np.ndarray, face_rect):
+
+    """Ambil 68 landmark wajah jika shape predictor tersedia."""
+
+    if shape_predictor is None:
+
         return None
 
-def align_face(img_bgr, landmarks):
-    """Align face based on eye positions"""
+    x, y, w, h = face_rect
+
+    rect = dlib.rectangle(int(x), int(y), int(x + w), int(y + h))
+
+    try:
+
+        shape = shape_predictor(img_gray, rect)
+
+        return np.array([(shape.part(i).x, shape.part(i).y) for i in range(68)])
+
+    except Exception:
+
+        return None
+
+
+
+
+
+def align_face(img_bgr: np.ndarray, landmarks):
+
+    """Rotasi wajah agar kedua mata sejajar."""
+
     if landmarks is None or len(landmarks) < 48:
+
         return img_bgr, 0.0
-    
-    # Eye centers
+
     left_eye = np.mean(landmarks[36:42], axis=0)
+
     right_eye = np.mean(landmarks[42:48], axis=0)
-    
-    # Compute rotation angle
+
     dx = right_eye[0] - left_eye[0]
+
     dy = right_eye[1] - left_eye[1]
+
     angle = np.degrees(np.arctan2(dy, dx))
-    
-    # Rotate image
+
     h, w = img_bgr.shape[:2]
+
     center = (w // 2, h // 2)
+
     M = cv2.getRotationMatrix2D(center, angle, 1.0)
+
     aligned = cv2.warpAffine(img_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    
+
     return aligned, angle
 
-def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
-    """Enhanced face cropping using edge detection around landmarks with 5% padding"""
+
+
+
+
+def crop_lower_face_enhanced(img_bgr: np.ndarray, landmarks, include_eyes=False) -> np.ndarray:
+
+    """Potong ROI wajah (bisa termasuk mata) dengan padding aman."""
+
     if landmarks is None or len(landmarks) < 68:
-        # Fallback: use bottom 60% of image or adjust for eyes
+
         h, w = img_bgr.shape[:2]
-        if include_eyes:
-            top = int(h * 0.2)  # Include more from top for eyes
-        else:
-            top = int(h * 0.4)
+
+        top = int(h * 0.2) if include_eyes else int(h * 0.4)
+
         roi = img_bgr[top:, :]
-        roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
-    
-    # Get face boundary from landmarks - left and right from jawline
-    jaw_points = landmarks[0:17]  # Jawline points
+
+        return cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), ROI_SIZE, interpolation=cv2.INTER_AREA)
+
+    jaw_points = landmarks[0:17]
+
     left_x = int(np.min(jaw_points[:, 0]))
+
     right_x = int(np.max(jaw_points[:, 0]))
-    
-    # Determine top and bottom based on mode
+
     if include_eyes:
-        # Include full face: from forehead to chin
-        eyebrow_points = landmarks[17:27]  # Both eyebrows
-        top_y = int(np.min(eyebrow_points[:, 1]))
+
+        top_y = int(np.min(landmarks[17:27, 1]))
+
     else:
-        # Lower face: from nose to chin
-        top_y = int(landmarks[29][1])  # Nose tip
-    
-    bottom_y = int(landmarks[8][1])  # Chin
-    
-    # Calculate dimensions for padding
+
+        top_y = int(landmarks[29][1])
+
+    bottom_y = int(landmarks[8][1])
+
     width = right_x - left_x
+
     height = bottom_y - top_y
-    
-    # Apply 1% padding
+
     padding_x = int(width * 0.01)
+
     padding_y = int(height * 0.05)
-    
-    # Apply padding to boundaries
+
     h_img, w_img = img_bgr.shape[:2]
+
     left = max(0, left_x - padding_x)
+
     right = min(w_img, right_x + padding_x)
+
     top = max(0, top_y - padding_y)
+
     bottom = min(h_img, bottom_y + padding_y)
-    
-    # Safety check
+
     if left >= right or top >= bottom:
+
         h, w = img_bgr.shape[:2]
-        if include_eyes:
-            top = int(h * 0.2)
-        else:
-            top = int(h * 0.4)
+
+        top = int(h * 0.2) if include_eyes else int(h * 0.4)
+
         roi = img_bgr[top:, :]
-        roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
-    
-    # Crop region
+
+        return cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), ROI_SIZE, interpolation=cv2.INTER_AREA)
+
     roi = img_bgr[top:bottom, left:right]
-    
+
     if roi.size == 0:
+
         h, w = img_bgr.shape[:2]
-        if include_eyes:
-            top = int(h * 0.2)
-        else:
-            top = int(h * 0.4)
+
+        top = int(h * 0.2) if include_eyes else int(h * 0.4)
+
         roi = img_bgr[top:, :]
-    
-    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if len(roi.shape) == 3 else roi
+
+    roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+
     return cv2.resize(roi_gray, ROI_SIZE, interpolation=cv2.INTER_AREA)
 
-# ---------------------------
-# Preview/Test functions (for development and debugging)
-# ---------------------------
 
-def preview_augmentations(image_path, include_eyes=None, num_pose=3, num_lighting=3):
-    """
-    Preview augmentation pipeline for a single image
-    
-    Args:
-        image_path: Path to image file
-        include_eyes: Whether to include eyes in cropping
-        num_pose: Number of pose augmentations to generate
-        num_lighting: Number of lighting augmentations to generate
-    """
-    print(f"Previewing augmentations for: {image_path}")
-    print(f"Include eyes: {include_eyes}")
-    print(f"Pose augmentations: {num_pose}, Lighting augmentations: {num_lighting}")
-    print()
-    
-    # Show full augmentation preview (3 rows: preprocessing, pose, lighting)
-    print("Showing augmentation preview...")
-    all_rois = robust_preprocess_face(
-        image_path, 
-        show=True, 
-        augment=True,  # Show full augmentation grid
-        include_eyes=include_eyes
-    )
-    
-    print(f"Generated {len(all_rois)} total ROIs:")
-    print("  - 1 original")
-    print(f"  - {len(all_rois)-1} lighting augmentations")
-    
-    # Show individual augmentations if wanted
-    show_individual = input("\nShow individual augmentations? (y/n): ").lower().strip()
-    if show_individual == 'y':
-        # Show all ROIs in a grid
-        n_rois = len(all_rois)
-        cols = 4
-        rows = (n_rois + cols - 1) // cols
-        
-        fig, axs = plt.subplots(rows, cols, figsize=(16, 4*rows))
-        axs = axs.flatten() if rows > 1 else [axs] if cols == 1 else axs
-        
-        for i, roi in enumerate(all_rois):
-            axs[i].imshow(roi, cmap='gray')
-            if i == 0:
-                axs[i].set_title("Original")
-            elif i <= 3:
-                axs[i].set_title(f"Pose {i}")
-            elif i <= 5:
-                axs[i].set_title(f"Lighting {i-3}")
-            else:
-                axs[i].set_title(f"Noise {i-5}")
-            axs[i].axis("off")
-        
-        # Hide unused subplots
-        for i in range(len(all_rois), len(axs)):
-            axs[i].axis("off")
-            
-        plt.tight_layout()
-        plt.show()
 
-# Example usage:
-# preview_augmentations("path/to/image.jpg", include_eyes=True)
-# ---------------------------
 
-def generate_lighting_augmentations(roi_gray, num_augments=3):
-    """Generate lighting variations"""
-    augmented = []
-    
-    # Original
-    augmented.append(roi_gray)
-    
-    # Brightness variations - first is darker, second is brighter
-    for factor in [0.3, 1.1]:  # 0.3 = very dark, 1.3 = brighter
-        adjusted = np.clip(roi_gray.astype(float) * factor, 0, 255).astype(np.uint8)
+
+def generate_lighting_augmentations(roi_gray: np.ndarray, num_augments=3):
+
+    """Variasi pencahayaan sederhana untuk augmentasi."""
+
+    augmented = [roi_gray]
+
+    for factor in [0.3, 1.1]:
+
+        adjusted = np.clip(roi_gray.astype(np.float32) * factor, 0, 255).astype(np.uint8)
+
         augmented.append(adjusted)
+
         if len(augmented) >= num_augments + 1:
+
             break
-    
-    # Gamma correction
+
     if len(augmented) < num_augments + 1:
+
         for gamma in [0.8, 1.2]:
+
             table = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)]).astype(np.uint8)
-            corrected = cv2.LUT(roi_gray, table)
-            augmented.append(corrected)
+
+            augmented.append(cv2.LUT(roi_gray, table))
+
             if len(augmented) >= num_augments + 1:
+
                 break
-    
-    return augmented[:num_augments + 1]
 
-# ---------------------------
-# Main preprocessing pipeline
-# ---------------------------
+    return augmented[: num_augments + 1]
 
-def robust_preprocess_face(image_path, show=False, augment=False, include_eyes=None, landmarks=None):
-    """
-    Complete preprocessing pipeline with optional augmentation and eye inclusion
-    Args:
-        show: If True, displays preprocessing steps and augmentations (if augment=True)
-        augment: If True, generates additional augmented versions of the face ROI
-        include_eyes: If True, include eyes in cropping. If None, use global config.
-    Returns:
-        - Without augmentation: single ROI
-        - With augmentation: list of augmented ROIs
-    """
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-    img = cv2.imread(image_path)
-    if img is None:
-        raise ValueError(f"Could not read image: {image_path}")
-    # Detect face
-    face_rect, confidence = detect_face_multi_scale(img)
-    # Get landmarks early for precise background removal
-    gray_temp = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    landmarks = get_facial_landmarks(gray_temp, face_rect)
-    # Remove background using landmark-based masking
-    img_no_bg = remove_background_grabcut(img, face_rect, landmarks)
-    # Convert to grayscale and normalize lighting
-    gray = cv2.cvtColor(img_no_bg, cv2.COLOR_BGR2GRAY)
-    gray_normalized = advanced_lighting_normalize(gray)
-    # Update landmarks on normalized image if needed
-    if landmarks is None:
-        landmarks = get_facial_landmarks(gray_normalized, face_rect)
-    img_processed = cv2.cvtColor(gray_normalized, cv2.COLOR_GRAY2BGR)
-    # Align face
-    img_aligned, angle = align_face(img_processed, landmarks)
-    # Update landmarks after rotation
-    if landmarks is not None and angle != 0:
-        h, w = img_processed.shape[:2]
-        center = (w // 2, h // 2)
-        M = cv2.getRotationMatrix2D(center, angle, 1.0)
-        landmarks_homog = np.hstack([landmarks, np.ones((landmarks.shape[0], 1))])
-        landmarks = (M @ landmarks_homog.T).T
-    # Crop lower face
-    roi = crop_lower_face_enhanced(img_aligned, landmarks, include_eyes=include_eyes)
-    
-    if show:
-        # ...existing code for visualization...
-        pass
-    
-    if not augment:
-        return roi
-    
-    # Generate lighting augmentations
-    lighting_augs = generate_lighting_augmentations(roi, num_augments=2)
-    all_augs = [roi]
-    all_augs.extend(lighting_augs[1:])
-    return all_augs
 
-# ---------------------------
-# Feature extraction (DWT)
-# ---------------------------
 
-def extract_dwt_features(roi_gray, dwt_level=DWT_DECOMPOSITION_LEVEL, wavelet='haar', use_all_subbands=None):
-    """
-    Extract DWT features from grayscale ROI
-    
-    Args:
-        roi_gray: Grayscale face ROI (128x128)
-        dwt_level: Number of decomposition levels (default: 3)
-        wavelet: Wavelet type (default: 'haar')
-        use_all_subbands: If True, use LL+LH+HL+HH; if False, use only LL
-                         If None, uses global USE_ALL_SUBBANDS config
-    
-    Returns:
-        Flattened feature vector
-        
-    DWT Decomposition Structure (level=3, 128x128 input):
-        Level 1: LL1(64x64), LH1(64x64), HL1(64x64), HH1(64x64)
-        Level 2: LL2(32x32), LH2(32x32), HL2(32x32), HH2(32x32)
-        Level 3: LL3(16x16), LH3(16x16), HL3(16x16), HH3(16x16)
-        
-    coeffs structure:
-        coeffs[0] = LL3 (final approximation)
-        coeffs[1] = (LH3, HL3, HH3) - level 3 details
-        coeffs[2] = (LH2, HL2, HH2) - level 2 details
-        coeffs[3] = (LH1, HL1, HH1) - level 1 details
-    
-    Feature sizes (128x128 input, 3 levels):
-        - LL only: 16x16 = 256 features
-        - All subbands (final level): 16x16 * 4 = 1024 features
-        - All subbands (all levels): 256 + 3*(1024+4096+16384) = much larger
-    """
-    if use_all_subbands is None:
-        use_all_subbands = USE_ALL_SUBBANDS
-    
+
+
+def extract_dwt_features(roi_gray: np.ndarray, dwt_level=DWT_DECOMPOSITION_LEVEL, wavelet="haar", use_all_subbands=USE_ALL_SUBBANDS) -> np.ndarray:
+    """Ekstraksi fitur DWT (semua subband dari semua level)."""
     arr = roi_gray.astype(np.float32) / 255.0
     coeffs = pywt.wavedec2(arr, wavelet=wavelet, level=dwt_level)
-    
-    # coeffs[0] is the final LL (approximation) subband
-    LL = coeffs[0]
-    
-    if not use_all_subbands:
-        # Original behavior: only LL subband
-        return LL.flatten()
-    
-    # Use all 4 subbands from the final decomposition level
-    # coeffs[1] contains (LH, HL, HH) for the deepest level
-    LH, HL, HH = coeffs[1]
-    
-    # Concatenate all subbands: LL + LH + HL + HH
-    features = np.concatenate([
-        LL.flatten(),   # Approximation (low-low frequencies) - overall structure
-        LH.flatten(),   # Horizontal details (low-high) - horizontal edges
-        HL.flatten(),   # Vertical details (high-low) - vertical edges
-        HH.flatten()    # Diagonal details (high-high) - diagonal edges/textures
-    ])
-    
-    return features
-
-# ---------------------------
-# Dataset loading with augmentation
-# ---------------------------
-
-def load_dataset(dataset_path, augment=False, include_eyes=None, verbose=True):
-    """Load dataset with optional augmentation and eye inclusion"""
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-    X = []
-    y = []
-    
-    if not os.path.isdir(dataset_path):
-        raise FileNotFoundError("Dataset folder not found: " + dataset_path)
-    
-    for label in sorted(os.listdir(dataset_path)):
-        p_label = os.path.join(dataset_path, label)
-        if not os.path.isdir(p_label):
-            continue
-        for fname in sorted(os.listdir(p_label)):
-            fpath = os.path.join(p_label, fname)
-            try:
-                rois = robust_preprocess_face(fpath, show=False, augment=augment, include_eyes=include_eyes)
-                 
-                # Handle both single ROI and list of ROIs
-                if not isinstance(rois, list):
-                    rois = [rois]
-                
-                for roi in rois:
-                    feat = extract_dwt_features(roi)
-                    X.append(feat)
-                    y.append(label)
-                
-                if verbose:
-                    aug_info = f" (+{len(rois)-1} aug)" if augment and len(rois) > 1 else ""
-                    print(f"[OK] {label}/{fname}{aug_info}")
-            except Exception as e:
-                if verbose:
-                    print(f"[SKIP] {label}/{fname} -> {e}")
-    
-    X = np.array(X, dtype=np.float32)
-    y = np.array(y, dtype=object)
-    
-    if augment:
-        print(f"\n[INFO] Total samples with augmentation: {len(X)}")
-    
-    return X, y
-
-# ---------------------------
-# Save/Load helpers
-# ---------------------------
-
-def save_pipeline_joblib(pipeline, metadata, path=PICKLE_FN):
-    """Save pipeline to pickle file"""
-    payload = {"pipeline": pipeline, "metadata": metadata}
-    joblib.dump(payload, path, compress=3)
-    print("[SAVE] Pipeline saved to", path)
+    all_coeffs = []
+    for coeff in coeffs:
+        if isinstance(coeff, tuple):
+            all_coeffs.extend(coeff)
+        else:
+            all_coeffs.append(coeff)
+    return np.concatenate([c.flatten() for c in all_coeffs])
 
 
-def save_pipeline_h5(pipeline, metadata, path):
-    """Save pipeline components to HDF5 file for better portability"""
-    import json
-    
-    scaler = pipeline.named_steps["scaler"]
-    pca = pipeline.named_steps["pca"]
-    svc = pipeline.named_steps["svc"]
-    
-    with h5py.File(path, 'w') as f:
-        # Save metadata as JSON string
-        f.attrs['metadata'] = json.dumps(metadata)
-        
-        # Save StandardScaler parameters
-        scaler_grp = f.create_group('scaler')
-        scaler_grp.create_dataset('mean_', data=scaler.mean_)
-        scaler_grp.create_dataset('var_', data=scaler.var_)
-        scaler_grp.create_dataset('scale_', data=scaler.scale_)
-        scaler_grp.attrs['n_features_in_'] = scaler.n_features_in_
-        scaler_grp.attrs['n_samples_seen_'] = scaler.n_samples_seen_
-        
-        # Save PCA parameters
-        pca_grp = f.create_group('pca')
-        pca_grp.create_dataset('components_', data=pca.components_)
-        pca_grp.create_dataset('mean_', data=pca.mean_)
-        pca_grp.create_dataset('explained_variance_', data=pca.explained_variance_)
-        pca_grp.create_dataset('explained_variance_ratio_', data=pca.explained_variance_ratio_)
-        pca_grp.create_dataset('singular_values_', data=pca.singular_values_)
-        pca_grp.attrs['n_components_'] = pca.n_components_
-        pca_grp.attrs['n_features_in_'] = pca.n_features_in_
-        pca_grp.attrs['n_samples_'] = pca.n_samples_
-        if hasattr(pca, 'noise_variance_'):
-            pca_grp.attrs['noise_variance_'] = pca.noise_variance_
-        
-        # Save SVC parameters
-        svc_grp = f.create_group('svc')
-        svc_grp.create_dataset('support_vectors_', data=svc.support_vectors_)
-        svc_grp.create_dataset('dual_coef_', data=svc.dual_coef_)
-        svc_grp.create_dataset('intercept_', data=svc.intercept_)
-        svc_grp.create_dataset('support_', data=svc.support_)
-        svc_grp.create_dataset('n_support_', data=svc.n_support_)
-        
-        # Save classes as strings
-        classes_encoded = [c.encode('utf-8') if isinstance(c, str) else str(c).encode('utf-8') for c in svc.classes_]
-        svc_grp.create_dataset('classes_', data=classes_encoded)
-        
-        # SVC attributes
-        svc_grp.attrs['kernel'] = svc.kernel
-        svc_grp.attrs['C'] = svc.C
-        svc_grp.attrs['gamma'] = str(svc.gamma) if isinstance(svc.gamma, str) else svc.gamma
-        svc_grp.attrs['degree'] = svc.degree
-        svc_grp.attrs['coef0'] = svc.coef0
-        svc_grp.attrs['probability'] = svc.probability
-        
-        # Save probability parameters if available (use internal names)
-        if hasattr(svc, '_probA') and svc._probA is not None:
-            svc_grp.create_dataset('probA_', data=svc._probA)
-        elif hasattr(svc, 'probA_') and svc.probA_ is not None:
-            svc_grp.create_dataset('probA_', data=svc.probA_)
-        if hasattr(svc, '_probB') and svc._probB is not None:
-            svc_grp.create_dataset('probB_', data=svc._probB)
-        elif hasattr(svc, 'probB_') and svc.probB_ is not None:
-            svc_grp.create_dataset('probB_', data=svc.probB_)
-        
-        # Save _gamma for actual computed gamma value
-        if hasattr(svc, '_gamma'):
-            svc_grp.attrs['_gamma'] = svc._gamma
-    
-    print("[SAVE] Pipeline saved to", path)
 
 
-def load_pipeline_h5(path):
-    """Load pipeline from HDF5 file"""
-    import json
-    
-    with h5py.File(path, 'r') as f:
-        # Load metadata
-        metadata = json.loads(f.attrs['metadata'])
-        
-        # Reconstruct StandardScaler
-        scaler = StandardScaler()
-        scaler_grp = f['scaler']
-        scaler.mean_ = scaler_grp['mean_'][:]
-        scaler.var_ = scaler_grp['var_'][:]
-        scaler.scale_ = scaler_grp['scale_'][:]
-        scaler.n_features_in_ = scaler_grp.attrs['n_features_in_']
-        scaler.n_samples_seen_ = scaler_grp.attrs['n_samples_seen_']
-        
-        # Reconstruct PCA
-        pca_grp = f['pca']
-        n_components = pca_grp.attrs['n_components_']
-        pca = PCA(n_components=n_components)
-        pca.components_ = pca_grp['components_'][:]
-        pca.mean_ = pca_grp['mean_'][:]
-        pca.explained_variance_ = pca_grp['explained_variance_'][:]
-        pca.explained_variance_ratio_ = pca_grp['explained_variance_ratio_'][:]
-        pca.singular_values_ = pca_grp['singular_values_'][:]
-        pca.n_components_ = n_components
-        pca.n_features_in_ = pca_grp.attrs['n_features_in_']
-        pca.n_samples_ = pca_grp.attrs['n_samples_']
-        if 'noise_variance_' in pca_grp.attrs:
-            pca.noise_variance_ = pca_grp.attrs['noise_variance_']
-        
-        # Reconstruct SVC
-        svc_grp = f['svc']
-        gamma_val = svc_grp.attrs['gamma']
-        if isinstance(gamma_val, bytes):
-            gamma_val = gamma_val.decode('utf-8')
-        try:
-            gamma_val = float(gamma_val)
-        except ValueError:
-            pass  # Keep as string like 'scale'
-        
-        svc = SVC(
-            kernel=svc_grp.attrs['kernel'],
-            C=svc_grp.attrs['C'],
-            gamma=gamma_val,
-            degree=svc_grp.attrs['degree'],
-            coef0=svc_grp.attrs['coef0'],
-            probability=bool(svc_grp.attrs['probability']),
-            class_weight='balanced'
-        )
-        
-        # Load data needed for reconstruction
-        support_vectors = svc_grp['support_vectors_'][:]
-        dual_coef = svc_grp['dual_coef_'][:]
-        intercept = svc_grp['intercept_'][:]
-        support = svc_grp['support_'][:]
-        n_support = svc_grp['n_support_'][:]
-        
-        # Decode classes
-        classes_raw = svc_grp['classes_'][:]
-        classes = np.array([c.decode('utf-8') if isinstance(c, bytes) else c for c in classes_raw])
-        
-        # Set fitted attributes directly via __dict__ to bypass property restrictions
-        svc.__dict__['support_vectors_'] = support_vectors
-        svc.__dict__['_dual_coef_'] = dual_coef
-        svc.__dict__['_intercept_'] = intercept
-        svc.__dict__['support_'] = support
-        svc.__dict__['_n_support'] = n_support
-        svc.__dict__['classes_'] = classes
-        svc.__dict__['n_features_in_'] = support_vectors.shape[1]
-        svc.__dict__['_sparse'] = False
-        svc.__dict__['fit_status_'] = 0
-        svc.__dict__['shape_fit_'] = (support_vectors.shape[0], support_vectors.shape[1])
-        
-        # Load probability parameters
-        if 'probA_' in svc_grp:
-            svc.__dict__['_probA'] = svc_grp['probA_'][:]
-        if 'probB_' in svc_grp:
-            svc.__dict__['_probB'] = svc_grp['probB_'][:]
-        
-        if '_gamma' in svc_grp.attrs:
-            svc.__dict__['_gamma'] = svc_grp.attrs['_gamma']
-        
-        # Create pipeline
-        pipeline = Pipeline([
-            ("scaler", scaler),
-            ("pca", pca),
-            ("svc", svc)
-        ])
-    
+
+def compute_mse(reference: np.ndarray, processed: np.ndarray) -> float:
+
+    """Hitung Mean Squared Error sesuai rumus MSE."""
+
+    diff = reference.astype(np.float32) - processed.astype(np.float32)
+
+    return float(np.mean(diff ** 2))
+
+
+
+
+
+def compute_psnr(reference: np.ndarray, processed: np.ndarray, max_value: float = 255.0) -> float:
+
+    """Hitung PSNR berbasis MSE; nilai tak hingga bila MSE nol."""
+
+    mse = compute_mse(reference, processed)
+
+    if mse == 0:
+
+        return float("inf")
+
+    return 10.0 * np.log10((max_value ** 2) / mse)
+
+
+
+
+
+def detailed_preprocess(image_path: Path, include_eyes: bool = False):
+
+    """Pipeline lengkap untuk satu gambar, mengembalikan seluruh artefak perantara."""
+
+    image_path = Path(image_path)
+
+    original_bgr = cv2.imread(str(image_path))
+
+    if original_bgr is None:
+
+        raise FileNotFoundError(f"Gagal membaca gambar: {image_path}")
+
+    face_rect, _ = detect_face_multi_scale(original_bgr)
+
+    gray_initial = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2GRAY)
+
+    landmarks = get_facial_landmarks(gray_initial, face_rect)
+
+    bg_removed = remove_background_grabcut(original_bgr, face_rect, landmarks)
+
+    gray_bg_removed = cv2.cvtColor(bg_removed, cv2.COLOR_BGR2GRAY)
+
+    gray_normalized = advanced_lighting_normalize(gray_bg_removed)
+
+    img_processed = cv2.cvtColor(gray_normalized, cv2.COLOR_GRAY2BGR)
+
+    aligned, angle = align_face(img_processed, landmarks)
+
+    aligned_gray = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+
+    if landmarks is not None and angle != 0:
+
+        h, w = img_processed.shape[:2]
+
+        center = (w // 2, h // 2)
+
+        M = cv2.getRotationMatrix2D(center, angle, 1.0)
+
+        landmarks_homog = np.hstack([landmarks, np.ones((landmarks.shape[0], 1))])
+
+        landmarks = (M @ landmarks_homog.T).T
+
+    roi = crop_lower_face_enhanced(aligned, landmarks, include_eyes=include_eyes)
+
+    coeffs = pywt.wavedec2(roi.astype(np.float32) / 255.0, wavelet="haar", level=DWT_DECOMPOSITION_LEVEL)
+
+    subbands = {}
+
+    for i in range(len(coeffs)):
+
+        if i == 0:
+
+            level = DWT_DECOMPOSITION_LEVEL
+
+            subbands[f"LL{level}"] = coeffs[0]
+
+        else:
+
+            level = DWT_DECOMPOSITION_LEVEL - i + 1
+
+            lh, hl, hh = coeffs[i]
+
+            subbands[f"LH{level}"] = lh
+
+            subbands[f"HL{level}"] = hl
+
+            subbands[f"HH{level}"] = hh
+
+    features = extract_dwt_features(roi)
+
+    mse = compute_mse(gray_bg_removed, gray_normalized)
+
+    psnr = compute_psnr(gray_bg_removed, gray_normalized)
+
+    return {
+
+        "image_path": image_path,
+
+        "original_bgr": original_bgr,
+
+        "bg_removed_bgr": bg_removed,
+
+        "gray_pre": gray_bg_removed,
+
+        "gray_post": gray_normalized,
+
+        "aligned_bgr": aligned,
+
+        "aligned_gray": aligned_gray,
+
+    "roi": roi,
+
+    "subbands": subbands,
+
+    "features": features,
+        "mse": mse,
+
+        "psnr": psnr,
+
+        "face_rect": face_rect,
+
+        "landmarks": landmarks,
+
+    }
+
+
+
+
+
+def load_pipeline_artifact(path: Path = MODEL_PATH):
+
+    """Muat pipeline PCA+SVM yang sudah dilatih."""
+
+    if not path.exists():
+
+        raise FileNotFoundError(f"Model tidak ditemukan: {path}")
+
+    payload = joblib.load(path)
+
+    if isinstance(payload, dict) and "pipeline" in payload:
+
+        pipeline = payload["pipeline"]
+
+        metadata = payload.get("metadata", {})
+
+    else:
+
+        pipeline = payload
+
+        metadata = {}
+
     return pipeline, metadata
 
 
-def load_pipeline(path=PICKLE_FN):
-    """Load pipeline from pickle or H5 file"""
-    if path.endswith('.h5'):
-        return load_pipeline_h5(path)
-    data = joblib.load(path)
-    return data["pipeline"], data.get("metadata", {})
 
-# ---------------------------
-# Training pipeline
-# ---------------------------
+# %% [markdown]
+# # 3. Dataset Loading and Inspection
+# Mari kita eksplor struktur dataset wajah (sub-folder per identitas), menghitung jumlah citra, dan menyiapkan tabel ringkas yang akan dipakai di langkah berikutnya.
 
-def train_pipeline(dataset_path, augment=False, include_eyes=None, use_grid_search=False, use_optuna=False, optuna_trials=30):
-    """Train a robust face recognition pipeline with PCA + calibrated SVM
-    
-    Args:
-        dataset_path: Path to dataset folder (subfolders per class)
-        augment: Enable 3D pose augmentation
-        include_eyes: Include eyes in face ROI
-        use_grid_search: Use GridSearchCV for hyperparameter tuning
-        use_optuna: Use Optuna for hyperparameter tuning
-        optuna_trials: Number of Optuna trials when use_optuna=True
-    """
+# %%
+# Kumpulkan informasi dataset
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-    if use_optuna and use_grid_search:
-        print("[WARN] Both Optuna and GridSearch requested; Optuna will be used and GridSearch skipped.")
-        use_grid_search = False
 
-    print("=" * 70)
-    print(" " * 15 + "ROBUST FACE RECOGNITION TRAINING")
-    print("=" * 70)
-    print(f"Augmentation : {'ENABLED' if augment else 'DISABLED'}")
-    print(f"Include Eyes : {'ENABLED' if include_eyes else 'DISABLED'}")
-    print(f"Grid Search  : {'ENABLED' if use_grid_search else 'DISABLED (using defaults)'}")
-    print(f"Optuna       : {'ENABLED' if use_optuna else 'DISABLED'}")
-    print()
+def collect_dataset_info(base_dir: Path):
+    records = []
+    class_to_paths = {}
+    if not base_dir.exists():
+        return pd.DataFrame(), class_to_paths
+    for label_dir in sorted(base_dir.iterdir()):
+        if not label_dir.is_dir():
+            continue
+        image_paths = sorted(
+            [p for p in label_dir.rglob("*") if p.suffix.lower() in IMAGE_EXTENSIONS]
+        )
+        if not image_paths:
+            continue
+        class_to_paths[label_dir.name] = image_paths
+        records.append(
+            {
+                "label": label_dir.name,
+                "num_images": len(image_paths),
+                "sample_image": str(image_paths[0].relative_to(ROOT_DIR)),
+            }
+        )
+    df = pd.DataFrame(records).sort_values("label").reset_index(drop=True)
+    return df, class_to_paths
 
-    # ------------------------------------------------------------
-    # LOAD DATASET
-    # ------------------------------------------------------------
-    print("Loading dataset and extracting features...")
-    X, y = load_dataset(dataset_path, augment=augment, include_eyes=include_eyes)
+train_df, train_paths = collect_dataset_info(DATASET_DIR)
+test_df, test_paths = collect_dataset_info(TEST_DIR)
 
-    if X.shape[0] == 0:
-        raise RuntimeError("No samples loaded. Check dataset folder.")
+print(f"Jumlah kelas train : {len(train_paths)}")
+print(f"Jumlah kelas test  : {len(test_paths)}")
+print(f"Total citra train  : {train_df['num_images'].sum() if not train_df.empty else 0}")
+print(f"Total citra test   : {test_df['num_images'].sum() if not test_df.empty else 0}")
 
-    n_samples = X.shape[0]
-    n_classes = len(np.unique(y))
-    n_features = X.shape[1]
-    
-    print(f"\nDataset loaded: {n_samples} samples, {n_classes} classes, {n_features} features")
+if not train_df.empty:
+    display(train_df)
+else:
+    print("[WARN] Folder train belum tersedia/berisi.")
 
-    # Holdout split for final evaluation
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, stratify=y, random_state=42
-    )
-    
-    n_train = X_train.shape[0]
-    print(f"Training set: {n_train} samples, Test set: {X_test.shape[0]} samples")
+if not test_df.empty:
+    display(test_df)
 
-    # ------------------------------------------------------------
-    # DEFAULT PARAMETERS (used when GridSearch is disabled)
-    # ------------------------------------------------------------
-    default_params = {
-        "pca__n_components": 0.95,
-        "pca__whiten": False,
-        "svc__kernel": "rbf",
-        "svc__C": 10,
-        "svc__gamma": "scale",
-    }
-    best_model = None
-    best_params = None
-    grid_search_used = False
-    optuna_used = False
-    optuna_best_score = None
 
-    # ------------------------------------------------------------
-    # OPTUNA HYPERPARAMETER SEARCH (PCA + SVM)
-    # ------------------------------------------------------------
-    if use_optuna:
+# %% [markdown]
+# # 4. Single Image Workflow Visualization (Original → Preprocess → Feature Map → Prediction)
+# Kita pilih satu contoh wajah, jalankan seluruh pipeline, lalu tampilkan rangkaian visual:
+# 1. Citra asli
+# 2. ROI hasil pra-pemrosesan
+# 3. Peta fitur (LL band DWT)
+# 4. Visualisasi hasil klasifikasi dan probabilitas
+
+# %%
+# Pilih satu sampel dan visualisasikan seluruh pipeline
+
+try:
+
+    pipeline, pipeline_metadata = load_pipeline_artifact(MODEL_PATH)
+
+    print(f"Model termuat dari {MODEL_PATH.name} (fit {pipeline_metadata.get('created_at', 'N/A')}).")
+
+except FileNotFoundError as err:
+
+    pipeline = None
+
+    pipeline_metadata = {}
+
+    print(f"[WARN] {err}. Beberapa sel evaluasi akan dilewati sampai model dilatih ulang.")
+
+
+
+single_sample_artifacts = None
+
+single_sample_probs = None
+
+single_sample_prediction = None
+
+
+
+if pipeline is not None and train_paths:
+
+    sample_label = sorted(train_paths.keys())[0]
+
+    sample_image = train_paths[sample_label][0]
+
+    print(f"Contoh yang dipakai: {sample_label} → {sample_image.name}")
+
+    artifacts = detailed_preprocess(sample_image)
+
+
+
+    features_scaled = pipeline.named_steps["scaler"].transform([artifacts["features"]])
+
+    features_pca = pipeline.named_steps["pca"].transform(features_scaled)
+
+    probs = pipeline.named_steps["svc"].predict_proba(features_pca)[0]
+
+    classes = pipeline.named_steps["svc"].classes_
+
+    pred_idx = int(np.argmax(probs))
+
+    pred_label = classes[pred_idx]
+
+
+
+    # Visualisasi penuh tiap tahap ekstraksi
+
+    fig1, axes1 = plt.subplots(2, 3, figsize=(18, 10))
+
+    axes1[0, 0].imshow(cv2.cvtColor(artifacts["original_bgr"], cv2.COLOR_BGR2RGB))
+
+    axes1[0, 0].set_title("Original BGR")
+
+    axes1[0, 0].axis("off")
+
+
+
+    axes1[0, 1].imshow(cv2.cvtColor(artifacts["bg_removed_bgr"], cv2.COLOR_BGR2RGB))
+
+    axes1[0, 1].set_title("Background Removed")
+
+    axes1[0, 1].axis("off")
+
+
+
+    axes1[0, 2].imshow(artifacts["gray_pre"], cmap="gray")
+
+    axes1[0, 2].set_title("Gray Before Normalise")
+
+    axes1[0, 2].axis("off")
+
+
+
+    axes1[1, 0].imshow(artifacts["gray_post"], cmap="gray")
+
+    axes1[1, 0].set_title("Gray After MSR+CLAHE")
+
+    axes1[1, 0].axis("off")
+
+
+
+    axes1[1, 1].imshow(artifacts["aligned_gray"], cmap="gray")
+
+    axes1[1, 1].set_title("Aligned Face")
+
+    axes1[1, 1].axis("off")
+
+
+
+    axes1[1, 2].imshow(artifacts["roi"], cmap="gray")
+
+    axes1[1, 2].set_title("ROI (Input DWT)")
+
+    axes1[1, 2].axis("off")
+
+    plt.tight_layout()
+
+    plt.show()
+
+
+
+    # Visualisasi semua subband DWT dari semua level
+
+    num_subbands = len(artifacts["subbands"])
+
+    cols = 4
+
+    rows = (num_subbands + cols - 1) // cols
+
+    fig2, axes2 = plt.subplots(rows, cols, figsize=(16, 4 * rows))
+
+    axes2 = axes2.flatten()
+
+    for ax, (band_name, band_matrix) in zip(axes2, artifacts["subbands"].items()):
+
+        ax.imshow(band_matrix, cmap="magma")
+
+        ax.set_title(f"{band_name} band")
+
+        ax.axis("off")
+
+    # Hide unused axes
+
+    for ax in axes2[len(artifacts["subbands"]):]:
+
+        ax.axis("off")
+
+    plt.tight_layout()
+
+    plt.show()
+
+
+
+    # Print matrix details for each subband
+
+    print("\nSubband Matrix Details:")
+
+    for band_name, band_matrix in artifacts["subbands"].items():
+
+        print(f"\n{band_name} band:")
+
+        print(f"  Shape: {band_matrix.shape}")
+
+        print(f"  Array (first 5x5):\n{band_matrix[:5, :5]}")
+
+        print(f"  Min: {band_matrix.min():.4f}, Max: {band_matrix.max():.4f}, Mean: {band_matrix.mean():.4f}")
+
+
+
+    # Calculate and print proportions
+
+    total_elements = sum(band_matrix.size for band_matrix in artifacts["subbands"].values())
+
+    total_variance = sum(np.var(band_matrix.flatten()) for band_matrix in artifacts["subbands"].values())
+
+    print(f"\nTotal feature elements: {total_elements}")
+
+    print(f"Total variance: {total_variance:.4f}")
+
+    print("\nSubband Proportions:")
+
+    for band_name, band_matrix in artifacts["subbands"].items():
+
+        size_prop = band_matrix.size / total_elements
+
+        var = np.var(band_matrix.flatten())
+
+        var_prop = var / total_variance
+
+        print(f"  {band_name}: Size proportion: {size_prop:.4f}, Variance proportion: {var_prop:.4f}")
+
+
+
+    # Print PCA details if pipeline is loaded
+
+    if pipeline is not None:
+
+        pca = pipeline.named_steps["pca"]
+
+        print("\nPCA Details:")
+
+        print(f"  Number of components: {pca.n_components_}")
+
+        print(f"  Explained variance: {pca.explained_variance_[:10]}")  # First 10
+
+        print(f"  Explained variance ratio: {pca.explained_variance_ratio_[:10]}")  # First 10
+
+        print(f"  Total explained variance: {pca.explained_variance_ratio_.sum():.4f}")
+
+        print(f"  Components shape: {pca.components_.shape}")
+
+        print(f"  First component (first 10 weights): {pca.components_[0][:10]}")  # First 10 weights of first component
+
+
+
+        # Visualization of explained variance
+
+        explained_ratios = pca.explained_variance_ratio_
+
+        cumulative = np.cumsum(explained_ratios)
+
+        plt.figure(figsize=(12, 4))
+
+        plt.subplot(1, 3, 1)
+
+        plt.plot(explained_ratios[:20], marker='o', linestyle='-')
+
+        plt.title('Explained Variance Ratio per Component')
+
+        plt.xlabel('Component Index')
+
+        plt.ylabel('Explained Variance Ratio')
+
+        plt.grid(True)
+
+        plt.subplot(1, 3, 2)
+
+        plt.plot(cumulative[:20], marker='o', linestyle='-')
+
+        plt.title('Cumulative Explained Variance Ratio')
+
+        plt.xlabel('Component Index')
+
+        plt.ylabel('Cumulative Ratio')
+
+        plt.grid(True)
+
+        plt.subplot(1, 3, 3)
+
+        plt.bar(range(len(explained_ratios[:10])), explained_ratios[:10])
+
+        plt.title('Top 10 Explained Variance Ratios')
+
+        plt.xlabel('Component Index')
+
+        plt.ylabel('Ratio')
+
+        plt.xticks(range(10))
+
+        plt.tight_layout()
+
+        plt.show()
+
+
+
+        # Print cumulative explained variance in percentage
+
+        print("\nCumulative Explained Variance (%):")
+
+        for i in range(1, min(11, len(cumulative) + 1)):
+
+            print(f"  First {i} components: {cumulative[i-1] * 100:.3f}%")
+
+
+
+    # Visualisasi prediksi akhir
+
+    fig3, ax3 = plt.subplots(1, 1, figsize=(4, 4))
+
+    ax3.imshow(artifacts["roi"], cmap="gray")
+
+    ax3.set_title(f"Prediksi: {pred_label}\nProb: {probs[pred_idx]:.1%}")
+
+    ax3.axis("off")
+
+    plt.tight_layout()
+
+    plt.show()
+
+
+
+    prob_df = pd.DataFrame({"class": classes, "probability": probs}).sort_values("probability", ascending=False)
+
+    display(prob_df.head())
+
+    print(f"MSE pre/post : {artifacts['mse']:.4f}")
+
+    print(f"PSNR pre/post: {artifacts['psnr']:.2f} dB")
+
+
+
+    single_sample_artifacts = artifacts
+
+    single_sample_probs = probs
+
+    single_sample_prediction = pred_label
+
+else:
+
+    print("[INFO] Lewati visualisasi karena model atau dataset belum tersedia.")
+
+
+# %% [markdown]
+# # 5. Batch Feature Extraction via DWT
+# Selanjutnya kita proses sekumpulan citra (maksimal `MAX_SAMPLES_PER_CLASS` per kelas) untuk mengekstrak fitur DWT.
+# Dataset hasil ekstraksi akan dipakai ulang untuk pelatihan dan evaluasi.
+
+# %%
+# Ekstraksi fitur batch + statistik pra-pemrosesan
+
+extraction_records = []
+
+detection_failures = []
+
+total_samples = 0
+
+total_augmented = 0
+
+
+
+for label, paths in train_paths.items():
+
+    subset = paths[:MAX_SAMPLES_PER_CLASS]
+
+    for img_path in subset:
+
+        total_samples += 1
+
         try:
-            import optuna
-        except ImportError as exc:
-            raise ImportError("Optuna is not installed. Please install it with 'pip install optuna'.") from exc
 
-        cv = StratifiedKFold(n_splits=min(5, n_classes), shuffle=True, random_state=42)
+            artifacts = detailed_preprocess(img_path)
 
-        def objective(trial):
-            n_components = trial.suggest_float("pca__n_components", 0.80, 0.99)
-            whiten = trial.suggest_categorical("pca__whiten", [True, False])
-            C_val = trial.suggest_float("svc__C", 1e-1, 1e3, log=True)
-            gamma_val = trial.suggest_float("svc__gamma", 1e-4, 1.0, log=True)
+            extraction_records.append(
 
-            pipe_obj = Pipeline([
-                ("scaler", StandardScaler()),
-                ("pca", PCA(
-                    n_components=n_components,
-                    whiten=whiten,
-                    svd_solver="full",
-                    random_state=42
-                )),
-                ("svc", SVC(
-                    C=C_val,
-                    kernel="rbf",
-                    gamma=gamma_val,
-                    probability=True,
-                    class_weight="balanced",
-                    random_state=42
-                )),
-            ])
+                {
 
-            scores = cross_val_score(
-                pipe_obj,
-                X_train,
-                y_train,
-                cv=cv,
-                scoring="accuracy",
-                n_jobs=1  # Set to 1 for Optuna parallelization
+                    "label": label,
+
+                    "image_path": img_path,
+
+                    "features": artifacts["features"],
+
+                    "mse": artifacts["mse"],
+
+                    "psnr": artifacts["psnr"],
+
+                    "augmentation": "orig",
+
+                }
+
             )
-            return scores.mean()
 
-        print(f"\nRunning Optuna study for PCA+SVM ({optuna_trials} trials)...")
-        study = optuna.create_study(direction="maximize")
-        study.optimize(objective, n_trials=optuna_trials, n_jobs=-1, show_progress_bar=True)
+            if ENABLE_AUGMENTATION:
 
-        optuna_used = True
-        optuna_best_score = study.best_value
-        best_params = {
-            "pca__n_components": study.best_params["pca__n_components"],
-            "pca__whiten": study.best_params["pca__whiten"],
-            "svc__kernel": "rbf",
-            "svc__C": study.best_params["svc__C"],
-            "svc__gamma": study.best_params["svc__gamma"],
-        }
+                augmented_rois = generate_lighting_augmentations(
 
-        print("\nOptuna best params:")
-        for k, v in best_params.items():
-            print(f"  {k}: {v}")
-        print(f"  CV accuracy: {optuna_best_score:.4f}")
+                    artifacts["roi"], num_augments=AUGMENTATIONS_PER_SAMPLE
 
-        best_model = Pipeline([
-            ("scaler", StandardScaler()),
-            ("pca", PCA(
-                n_components=best_params["pca__n_components"],
-                whiten=best_params["pca__whiten"],
-                svd_solver="full",
-                random_state=42
-            )),
-            ("svc", SVC(
-                C=best_params["svc__C"],
-                kernel=best_params["svc__kernel"],
-                gamma=best_params["svc__gamma"],
-                probability=True,
-                class_weight="balanced",
-                random_state=42
-            )),
-        ])
-        best_model.fit(X_train, y_train)
+                )
 
-    # ------------------------------------------------------------
-    # GRID SEARCH (only if Optuna not used)
-    # ------------------------------------------------------------
-    if best_model is None and use_grid_search:
-        param_grid = {
-            "pca__n_components": [0.95],
-            "pca__whiten": [False],
-            "svc__kernel": ["rbf"],
-            "svc__C": [0.1, 1, 10],
-            "svc__gamma": ["scale"],
-        }
+                for aug_idx, aug_roi in enumerate(augmented_rois[1:], start=1):
 
-        pipe = Pipeline([
-            ("scaler", StandardScaler()),
-            ("pca", PCA(svd_solver="full", random_state=42)),
-            ("svc", SVC(probability=True, class_weight="balanced", random_state=42)),
-        ])
+                    aug_features = extract_dwt_features(aug_roi)
 
-        cv = StratifiedKFold(n_splits=min(5, n_classes), shuffle=True, random_state=42)
+                    extraction_records.append(
 
-        grid = GridSearchCV(
-            pipe,
-            param_grid,
-            cv=cv,
-            scoring="accuracy",
-            verbose=2,
-            n_jobs=-1,
-            error_score='raise'
+                        {
+
+                            "label": label,
+
+                            "image_path": img_path,
+
+                            "features": aug_features,
+
+                            "mse": np.nan,
+
+                            "psnr": np.nan,
+
+                            "augmentation": f"lighting_{aug_idx}",
+
+                        }
+
+                    )
+
+                    total_augmented += 1
+
+        except Exception as err:
+
+            detection_failures.append({"label": label, "image_path": img_path, "error": str(err)})
+
+
+
+print(f"Total sampel dianalisis : {total_samples}")
+
+print(f"Berhasil diproses      : {len(extraction_records) - total_augmented}")
+
+print(f"Total augmentasi       : {total_augmented}")
+
+print(f"Gagal deteksi wajah    : {len(detection_failures)}")
+
+
+
+if detection_failures:
+
+    display(pd.DataFrame(detection_failures).head())
+
+
+
+if extraction_records:
+
+    features_array = np.stack([rec["features"] for rec in extraction_records])
+
+    labels_array = np.array([rec["label"] for rec in extraction_records], dtype=object)
+
+    metrics_base = [rec for rec in extraction_records if rec.get("augmentation", "orig") == "orig"]
+
+    if metrics_base:
+
+        metrics_df = pd.DataFrame(
+
+            {
+
+                "label": [rec["label"] for rec in metrics_base],
+
+                "mse": [rec["mse"] for rec in metrics_base],
+
+                "psnr": [rec["psnr"] for rec in metrics_base],
+
+            }
+
         )
 
-        print("\nRunning Grid Search (this may take a while)...")
-        try:
-            grid.fit(X_train, y_train)
-        except Exception as e:
-            print(f"\nGrid Search failed: {e}")
-            print("\nFalling back to simple training with default parameters...")
-        else:
-            grid_search_used = True
-            print("\nBest parameters found:")
-            print(grid.best_params_)
-            best_model = grid.best_estimator_
-            best_params = grid.best_params_
+        display(metrics_df.groupby("label").agg(["mean", "std", "count"]).round(3))
 
-    # ------------------------------------------------------------
-    # SIMPLE TRAINING (fallback or when tuning disabled)
-    # ------------------------------------------------------------
-    if best_model is None:
-        print("\nTraining with default parameters...")
-        print(f"  PCA n_components: {default_params['pca__n_components']}")
-        print(f"  PCA whiten: {default_params['pca__whiten']}")
-        print(f"  SVC kernel: {default_params['svc__kernel']}")
-        print(f"  SVC C: {default_params['svc__C']}")
-        print(f"  SVC gamma: {default_params['svc__gamma']}")
-        
-        pipe = Pipeline([
-            ("scaler", StandardScaler()),
-            ("pca", PCA(
-                n_components=default_params["pca__n_components"],
-                whiten=default_params["pca__whiten"],
-                svd_solver="full",
-                random_state=42
-            )),
-            ("svc", SVC(
-                C=default_params["svc__C"],
-                kernel=default_params["svc__kernel"],
-                gamma=default_params["svc__gamma"],
-                probability=True,
-                class_weight="balanced",
-                random_state=42
-            )),
-        ])
-        pipe.fit(X_train, y_train)
-        best_model = pipe
-        best_params = default_params
-        print("Training complete!")
+    else:
 
-    # ------------------------------------------------------------
-    # FINAL EVALUATION & SAVE MODELS WITH DIFFERENT C VALUES
-    # ------------------------------------------------------------
-    print("\nTraining and evaluating models with different C values...")
-    
-    c_values = [0.1, 0.3, 0.5, 1, 3]
-    best_test_acc = 0
-    best_c_model = None
-    best_c_value = None
-    
-    for c_val in c_values:
-        print(f"\n{'='*50}")
-        print(f"Training model with C = {c_val}")
-        print(f"{'='*50}")
-        
-        # Get other parameters from best_params or defaults
-        if best_params is not None:
-            n_comp = best_params.get("pca__n_components", 0.95)
-            whiten = best_params.get("pca__whiten", False)
-            gamma_val = best_params.get("svc__gamma", "scale")
-        else:
-            n_comp = 0.95
-            whiten = False
-            gamma_val = "scale"
-        
-        # Create pipeline with specific C value
-        pipe_c = Pipeline([
-            ("scaler", StandardScaler()),
-            ("pca", PCA(
-                n_components=n_comp,
-                whiten=whiten,
-                svd_solver="full",
-                random_state=42
-            )),
-            ("svc", SVC(
-                C=c_val,
-                kernel="rbf",
-                gamma=gamma_val,
-                probability=True,
-                class_weight="balanced",
-                random_state=42
-            )),
-        ])
-        
-        # Train
-        pipe_c.fit(X_train, y_train)
-        
-        # Evaluate
-        y_pred = pipe_c.predict(X_test)
-        test_acc = accuracy_score(y_test, y_pred)
-        print(f"Test Accuracy (C={c_val}): {test_acc:.4f} ({test_acc*100:.2f}%)")
-        
-        # Track best model
-        if test_acc > best_test_acc:
-            best_test_acc = test_acc
-            best_c_model = pipe_c
-            best_c_value = c_val
-        
-        # Save model with C value in filename (both pkl and h5)
-        model_filename_pkl = os.path.join(MODEL_DIR, f"pipeline_C{c_val}.pkl")
-        model_filename_h5 = os.path.join(MODEL_DIR, f"pipeline_C{c_val}.h5")
-        
-        c_params = {
-            "pca__n_components": n_comp,
-            "pca__whiten": whiten,
-            "svc__kernel": "rbf",
-            "svc__C": c_val,
-            "svc__gamma": gamma_val if not isinstance(gamma_val, str) else gamma_val,
-        }
-        
+        metrics_df = pd.DataFrame()
+
+else:
+
+    features_array = np.empty((0, ROI_SIZE[0]))
+
+    labels_array = np.array([], dtype=object)
+
+    metrics_df = pd.DataFrame()
+
+
+# %% [markdown]
+# # 6. Model Training with PCA-SVM Pipeline
+# Jika diinginkan, kita bisa melatih ulang pipeline StandardScaler → PCA → SVC menggunakan fitur DWT yang baru saja diekstraksi.
+# Set `RETRAIN_MODEL = True` bila ingin menimpa model lama atau saat file `.pkl` belum tersedia.
+
+# %%
+# Opsi pelatihan ulang pipeline PCA+SVM
+RETRAIN_MODEL = True  # Ubah menjadi True bila ingin melatih ulang dan menyimpan model
+
+train_test_data = {}
+training_results_df = pd.DataFrame()
+extraction_df = pd.DataFrame(extraction_records)
+
+if features_array.size == 0:
+    print("[WARN] Belum ada fitur yang diekstraksi. Jalankan Section 5 terlebih dahulu.")
+else:
+    indices = np.arange(features_array.shape[0])
+    idx_train, idx_test = train_test_split(
+        indices,
+        test_size=0.2,
+        stratify=labels_array,
+        random_state=RANDOM_STATE,
+    )
+    X_train, X_test = features_array[idx_train], features_array[idx_test]
+    y_train, y_test = labels_array[idx_train], labels_array[idx_test]
+    train_split_df = extraction_df.iloc[idx_train].reset_index(drop=True)
+    test_split_df = extraction_df.iloc[idx_test].reset_index(drop=True)
+
+    train_test_data = {
+        "X_train": X_train,
+        "X_test": X_test,
+        "y_train": y_train,
+        "y_test": y_test,
+        "train_df": train_split_df,
+        "test_df": test_split_df,
+    }
+
+    if RETRAIN_MODEL:
+        c_values = [0.3, 0.5, 1.0, 3.0]
+        base_pipeline = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("pca", PCA(n_components=0.95, whiten=False, random_state=RANDOM_STATE)),
+                (
+                    "svc",
+                    SVC(
+                        C=1.0,
+                        kernel="rbf",
+                        gamma="scale",
+                        probability=True,
+                        class_weight="balanced",
+                        random_state=RANDOM_STATE,
+                    ),
+                ),
+            ]
+        )
+        param_grid = {"svc__C": c_values}
+        grid = GridSearchCV(
+            estimator=base_pipeline,
+            param_grid=param_grid,
+            scoring="accuracy",
+            cv=3,
+            n_jobs=-1,
+            refit=True,
+        )
+        grid.fit(X_train, y_train)
+        cv_results = pd.DataFrame(grid.cv_results_)
+        training_results_df = (
+            cv_results[["param_svc__C", "mean_test_score", "std_test_score"]]
+            .rename(
+                columns={
+                    "param_svc__C": "C",
+                    "mean_test_score": "cv_mean_accuracy",
+                    "std_test_score": "cv_std_accuracy",
+                }
+            )
+            .sort_values("cv_mean_accuracy", ascending=False)
+            .reset_index(drop=True)
+        )
+        display(training_results_df)
+
+        best_model = grid.best_estimator_
+        best_c = grid.best_params_["svc__C"]
+        y_pred = best_model.predict(X_test)
+        holdout_acc = accuracy_score(y_test, y_pred)
+
         metadata = {
-            "created_at": datetime.utcnow().isoformat() + "Z",
+            "created_at": pd.Timestamp.utcnow().isoformat(),
             "dwt_level": DWT_DECOMPOSITION_LEVEL,
             "roi_size": ROI_SIZE,
-            "augmentation": augment,
-            "include_eyes": include_eyes,
-            "best_params": c_params,
-            "test_accuracy": float(test_acc),
-            "n_samples": int(X.shape[0]),
-            "n_classes": int(n_classes),
-            "grid_search_used": grid_search_used,
-            "optuna_used": optuna_used,
-            "optuna_best_cv": float(optuna_best_score) if optuna_best_score is not None else None,
-            "optuna_trials": int(optuna_trials) if optuna_used else 0,
-            "c_value": c_val,
+            "n_samples": int(len(labels_array)),
+            "n_classes": int(len(np.unique(labels_array))),
+            "best_c": best_c,
+            "holdout_acc": float(holdout_acc),
         }
-        
-        # Save both formats
-        save_pipeline_joblib(pipe_c, metadata, path=model_filename_pkl)
-        save_pipeline_h5(pipe_c, metadata, path=model_filename_h5)
-    
-    # Summary
-    print(f"\n{'='*70}")
-    print("MODEL TRAINING SUMMARY")
-    print(f"{'='*70}")
-    print(f"Models saved:")
-    for c_val in c_values:
-        print(f"  - models/pipeline_C{c_val}.pkl")
-        print(f"  - models/pipeline_C{c_val}.h5")
-    print(f"\nBest performing model: C={best_c_value} with accuracy {best_test_acc:.4f} ({best_test_acc*100:.2f}%)")
-    
-    # Use best model for learning curve
-    best_model = best_c_model
-    test_acc = best_test_acc
+        joblib.dump({"pipeline": best_model, "metadata": metadata}, MODEL_PATH, compress=3)
+        print(f"Model baru disimpan ke {MODEL_PATH}")
+        pipeline = best_model
+        pipeline_metadata = metadata
+    else:
+        print("[INFO] Menggunakan model yang sudah ada di disk. Set RETRAIN_MODEL=True untuk melatih ulang.")
 
-    # ------------------------------------------------------------
-    # LEARNING CURVE
-    # ------------------------------------------------------------
-    print("\nGenerating learning curve...")
-    train_sizes, train_scores, val_scores = learning_curve(
-        best_model, X_train, y_train,
-        cv=3, scoring="accuracy",
-        train_sizes=np.linspace(0.3, 1.0, 5),
-        n_jobs=-1
-    )
+# %% [markdown]
+# # 7. Evaluation Metrics and Confusion Matrix
+# Gunakan set uji hasil split untuk menghitung metrik klasifikasi (accuracy, balanced accuracy, precision, recall)
+# serta menampilkan confusion matrix dalam bentuk heatmap.
 
-    plt.figure(figsize=(10, 6))
-    plt.plot(train_sizes, train_scores.mean(axis=1), 'o-', label="Training")
-    plt.plot(train_sizes, val_scores.mean(axis=1), 'o-', label="Validation")
-    plt.title("Learning Curve - Robust Model")
-    plt.xlabel("Training Examples")
-    plt.ylabel("Accuracy")
-    plt.grid(True)
-    plt.legend()
-    plt.show()
+# %%
+# Evaluasi komprehensif pada set uji
+from sklearn.metrics import classification_report
 
-    # ------------------------------------------------------------
-    # PCA VARIANCE PLOT
-    # ------------------------------------------------------------
-    pca = best_model.named_steps["pca"]
-    evr = pca.explained_variance_ratio_
-    cum_evr = np.cumsum(evr)
+evaluation_results = {}
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+if pipeline is None:
+    print("[WARN] Pipeline belum termuat. Jalankan Section 6 dengan RETRAIN_MODEL=True atau pastikan file model tersedia.")
+elif not train_test_data:
+    print("[WARN] Data train/test belum disiapkan. Jalankan Section 5 terlebih dahulu.")
+else:
+    X_test = train_test_data["X_test"]
+    y_test = train_test_data["y_test"]
 
-    # Scree plot
-    ax1.bar(range(1, len(evr) + 1), evr)
-    ax1.set_title("Explained Variance Ratio (Individual)")
-    ax1.set_xlabel("PC")
-    ax1.set_ylabel("Variance")
-
-    # Cumulative plot
-    ax2.plot(cum_evr, marker='o')
-    ax2.axhline(0.95, color='r', linestyle='--')
-    ax2.set_title("Cumulative Explained Variance")
-    ax2.set_xlabel("Number of Components")
-    ax2.set_ylabel("Cumulative Variance")
-
-    plt.show()
-
-    print("\nTraining complete!")
-    return best_model
-
-# ---------------------------
-# Testing utilities
-# ---------------------------
-
-def embedding_and_predict(pipeline, image_path, show=False, include_eyes=None):
-    """Extract embedding and predict for a single image"""
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-        
-    roi = robust_preprocess_face(image_path, show=show, augment=False, include_eyes=include_eyes)
-    feat = extract_dwt_features(roi)
-    
     scaler = pipeline.named_steps["scaler"]
     pca = pipeline.named_steps["pca"]
     svc = pipeline.named_steps["svc"]
-    
-    feat_scaled = scaler.transform([feat])
-    feat_pca = pca.transform(feat_scaled)
-    pred = svc.predict(feat_pca)[0]
-    prob = svc.predict_proba(feat_pca).max()
-    
-    return {
-        "roi": roi,
-        "feature_raw": feat,
-        "feature_pca": feat_pca.flatten(),
-        "prediction": pred,
-        "prob": float(prob)
+
+    X_test_scaled = scaler.transform(X_test)
+    X_test_pca = pca.transform(X_test_scaled)
+    y_pred = svc.predict(X_test_pca)
+    y_prob = svc.predict_proba(X_test_pca)
+
+    acc = accuracy_score(y_test, y_pred)
+    bal_acc = balanced_accuracy_score(y_test, y_pred)
+    report_dict = classification_report(y_test, y_pred, output_dict=True, zero_division=0)
+    report_df = pd.DataFrame(report_dict).transpose().round(3)
+    cm = confusion_matrix(y_test, y_pred, labels=svc.classes_)
+
+    print(f"Accuracy          : {acc:.3f}")
+    print(f"Balanced Accuracy : {bal_acc:.3f}")
+    display(report_df)
+
+    plt.figure(figsize=(6, 5))
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=svc.classes_, yticklabels=svc.classes_)
+    plt.title("Confusion Matrix")
+    plt.xlabel("Predicted")
+    plt.ylabel("Actual")
+    plt.tight_layout()
+    plt.show()
+
+    evaluation_results = {
+        "y_test": y_test,
+        "y_pred": y_pred,
+        "y_prob": y_prob,
+        "classes": svc.classes_,
+        "acc": acc,
+        "balanced_acc": bal_acc,
+        "report_df": report_df,
+        "confusion_matrix": cm,
     }
 
-def test_images(pipeline_path, image_paths, include_eyes=None):
-    """Test pipeline on provided images"""
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-        
-    pipeline, metadata = load_pipeline(pipeline_path)
-    
-    print("\n" + "=" * 70)
-    print(" " * 20 + "TESTING RESULTS")
-    print("=" * 70)
-    print(f"Model trained: {metadata.get('created_at', 'Unknown')}")
-    print(f"Training accuracy: {metadata.get('holdout_acc', 0)*100:.2f}%")
-    print(f"Augmentation used: {metadata.get('augmentation', False)}")
-    print(f"Include Eyes: {metadata.get('include_eyes', False)}")
-    print("=" * 70)
-    print()
-    
-    results = []
-    for p in image_paths:
-        try:
-            res = embedding_and_predict(pipeline, p, show=False, include_eyes=include_eyes)
-            results.append((p, res))
-            print(f"✓ [{os.path.basename(p)}] → {res['prediction']} (confidence: {res['prob']:.2%})")
-        except Exception as e:
-            print(f"✗ [{os.path.basename(p)}] → Error: {e}")
-            results.append((p, None))
-    
-    # Visualize results
-    n = len(results)
-    if n > 0:
-        cols = min(4, n)
-        rows = (n + cols - 1) // cols
-        
-        fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 3*rows))
-        if n == 1:
-            axs = [axs]
-        else:
-            axs = axs.flatten() if n > cols else axs
-        
-        for idx, (p, r) in enumerate(results):
-            ax = axs[idx] if isinstance(axs, (list, np.ndarray)) else axs
-            
-            if r is None:
-                ax.text(0.5, 0.5, "FAILED", ha='center', va='center')
-                ax.set_title(os.path.basename(p))
-                ax.axis("off")
-                continue
-            
-            ax.imshow(r["roi"], cmap="gray")
-            ax.set_title(f"{os.path.basename(p)}\n{r['prediction']} ({r['prob']:.1%})")
-            ax.axis("off")
-        
-        # Hide unused subplots
-        for idx in range(n, len(axs) if isinstance(axs, (list, np.ndarray)) else 1):
-            if isinstance(axs, (list, np.ndarray)):
-                axs[idx].axis("off")
-        
-        plt.tight_layout()
-        plt.show()
-    
-def test_batch_directory(pipeline_path, batch_dir, save_csv=None, include_eyes=None):
-    """Test pipeline on all images in a directory"""
-    if include_eyes is None:
-        include_eyes = INCLUDE_EYES
-        
-    pipeline, metadata = load_pipeline(pipeline_path)
-    
-    print("\n" + "=" * 70)
-    print(" " * 20 + "BATCH TESTING RESULTS")
-    print("=" * 70)
-    print(f"Model trained: {metadata.get('created_at', 'Unknown')}")
-    print(f"Testing accuracy: {metadata.get('test_accuracy', 0)*100:.2f}%")
-    print(f"C value: {metadata.get('c_value', 0)*100:.2f}%")
-    print(f"Augmentation used: {metadata.get('augmentation', False)}")
-    print(f"Include Eyes: {metadata.get('include_eyes', False)}")
-    print(f"Testing directory: {batch_dir}")
-    print("=" * 70)
-    print()
-    
-    if not os.path.isdir(batch_dir):
-        raise FileNotFoundError(f"Batch directory not found: {batch_dir}")
-    
-    # Collect all image files
-    image_extensions = ('.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif')
-    image_paths = []
-    
-    for root, dirs, files in os.walk(batch_dir):
-        for file in files:
-            if file.lower().endswith(image_extensions):
-                image_paths.append(os.path.join(root, file))
-    
-    if not image_paths:
-        print("No image files found in the directory!")
-        return
-    
-    print(f"Found {len(image_paths)} images to process...")
-    
-    results = []
-    successful_predictions = 0
-    
-    for i, img_path in enumerate(image_paths, 1):
-        try:
-            res = embedding_and_predict(pipeline, img_path, show=False, include_eyes=include_eyes)
-            results.append((img_path, res))
-            successful_predictions += 1
-            print(f"[{i:3d}/{len(image_paths)}] ✓ {os.path.basename(img_path)} → {res['prediction']} ({res['prob']:.2%})")
-        except Exception as e:
-            print(f"[{i:3d}/{len(image_paths)}] ✗ {os.path.basename(img_path)} → Error: {e}")
-            results.append((img_path, None))
-    
-    # Summary statistics
-    print(f"\n{'='*70}")
-    print("BATCH TESTING SUMMARY")
-    print(f"{'='*70}")
-    print(f"Total images: {len(image_paths)}")
-    print(f"Successful predictions: {successful_predictions}")
-    print(f"Failed predictions: {len(image_paths) - successful_predictions}")
-    print(f"Success rate: {successful_predictions/len(image_paths)*100:.1f}%")
-    
-    # Group by predicted class
-    if successful_predictions > 0:
-        predictions = {}
-        for img_path, res in results:
-            if res is not None:
-                pred = res['prediction']
-                if pred not in predictions:
-                    predictions[pred] = []
-                predictions[pred].append((img_path, res['prob']))
-        
-        print(f"\nPredictions by class:")
-        for pred_class, pred_list in sorted(predictions.items()):
-            avg_conf = sum(prob for _, prob in pred_list) / len(pred_list)
-            print(f"  {pred_class}: {len(pred_list)} images (avg confidence: {avg_conf:.2%})")
-    
-    # Save to CSV if requested
-    if save_csv:
-        import pandas as pd
-        csv_data = []
-        for img_path, res in results:
-            if res is not None:
-                csv_data.append({
-                    'image_path': img_path,
-                    'predicted_class': res['prediction'],
-                    'confidence': res['prob']
-                })
-            else:
-                csv_data.append({
-                    'image_path': img_path,
-                    'predicted_class': 'ERROR',
-                    'confidence': 0.0
-                })
-        
-        df = pd.DataFrame(csv_data)
-        df.to_csv(save_csv, index=False)
-        print(f"\nResults saved to: {save_csv}")
-    
-    print(f"{'='*70}")
-# CLI
-# ---------------------------
+# %% [markdown]
+# # 8. Quantitative Analysis: Accuracy, PSNR, MSE
+# Di sini kita gabungkan statistik deteksi dan klasifikasi:
+# - Akurasi deteksi wajah (jumlah sukses vs total)
+# - Akurasi klasifikasi
+# - Rata-rata PSNR dan MSE sebelum–sesudah pra-pemrosesan, baik global maupun per kelas
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Enhanced Face Recognition with 3D-like Augmentation"
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["train", "test", "preview"],
-        required=True,
-        help="train, test, or preview mode"
-    )
-    parser.add_argument(
-        "--dataset",
-        default="dataset",
-        help="dataset folder for training (subfolders per label)"
-    )
-    parser.add_argument(
-        "--augment",
-        action="store_true",
-        help="enable 3D pose and lighting augmentation during training"
-    )
-    parser.add_argument(
-        "--include-eyes",
-        action="store_true",
-        help="include eyes in face cropping (default: crop lower face only)"
-    )
-    parser.add_argument(
-        "--images",
-        nargs="+",
-        help="image paths for testing (individual images)"
-    )
-    parser.add_argument(
-        "--batch",
-        help="directory path for batch testing (all images in directory)"
-    )
-    parser.add_argument(
-        "--csv",
-        help="save batch results to CSV file"
-    )
-    parser.add_argument(
-        "--grid-search",
-        action="store_true",
-        help="enable GridSearchCV for hyperparameter tuning (default: disabled, uses fixed params)"
-    )
-    parser.add_argument(
-        "--optuna",
-        action="store_true",
-        help="enable Optuna hyperparameter tuning for PCA+SVM (overrides grid search if both set)"
-    )
-    parser.add_argument(
-        "--optuna-trials",
-        type=int,
-        default=30,
-        help="number of Optuna trials to run when --optuna is enabled (default: 30)"
-    )
-    parser.add_argument(
-        "--preview",
-        help="preview augmentations for a single image (shows preprocessing + augmentations)"
-    )
-    parser.add_argument(
-        "--model",
-        default=PICKLE_FN,
-        help="path to saved pipeline pickle for testing (default: models/pipeline.pkl)"
-    )
-    parser.add_argument(
-        "--c-value",
-        type=float,
-        choices=[0.1, 0.3, 0.5, 0.7, 0.9, 1.0, 3, 5, 10.0],
-        help="C value for SVM (used to select model file: pipeline_C{c_value}.pkl)"
-    )
-    parser.add_argument(
-        "--h5",
-        action="store_true",
-        help="Use H5 format model instead of pickle (for testing)"
-    )
-    
-    args = parser.parse_args()
-    
-    if args.mode == "preview":
-        if not args.preview:
-            parser.error("--preview requires an image path")
-        if not os.path.exists(args.preview):
-            raise FileNotFoundError(f"Preview image not found: {args.preview}")
-        preview_augmentations(args.preview, include_eyes=args.include_eyes)
-        return
-    
-    if args.mode == "train":
-        train_pipeline(
-            args.dataset,
-            augment=args.augment,
-            include_eyes=args.include_eyes,
-            use_grid_search=args.grid_search,
-            use_optuna=args.optuna,
-            optuna_trials=args.optuna_trials,
-        )
-    else:
-        # Determine model path
-        ext = ".h5" if args.h5 else ".pkl"
-        if args.c_value is not None:
-            model_path = os.path.join(MODEL_DIR, f"pipeline_C{args.c_value}{ext}")
-        else:
-            # Default to C=10 model if no c-value specified
-            default_model = os.path.join(MODEL_DIR, f"pipeline_C1{ext}")
-            fallback_model = os.path.join(MODEL_DIR, "optune_test_robust_pipeline.pkl")
-            model_path = default_model if os.path.exists(default_model) else fallback_model
-            
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"Model file not found: {model_path}")
-        
-        if args.batch:
-            # Batch testing mode
-            test_batch_directory(model_path, args.batch, save_csv=args.csv, include_eyes=args.include_eyes)
-        elif args.images:
-            # Individual image testing mode
-            test_images(model_path, args.images, include_eyes=args.include_eyes)
-        else:
-            parser.error("--images or --batch required in test mode")
+# %%
+# Ringkasan kuantitatif deteksi & klasifikasi
 
-if __name__ == "__main__":
-    main()
+quantitative_summary = {}
+
+
+
+detection_total = total_samples if 'total_samples' in globals() else 0
+
+base_records = [rec for rec in extraction_records if rec.get("augmentation", "orig") == "orig"]
+
+detection_success = len(base_records)
+
+detection_accuracy = (detection_success / detection_total) if detection_total else 0.0
+
+
+
+classification_accuracy = evaluation_results.get("acc", np.nan)
+
+classification_bal_acc = evaluation_results.get("balanced_acc", np.nan)
+
+
+
+mean_mse = metrics_df["mse"].mean() if not metrics_df.empty else np.nan
+
+mean_psnr = metrics_df["psnr"].mean() if not metrics_df.empty else np.nan
+
+
+
+summary_table = pd.DataFrame(
+
+    [
+
+        {"Metric": "Detection Accuracy", "Value": detection_accuracy},
+
+        {"Metric": "Classification Accuracy", "Value": classification_accuracy},
+
+        {"Metric": "Balanced Accuracy", "Value": classification_bal_acc},
+
+        {"Metric": "Mean MSE (pre vs post)", "Value": mean_mse},
+
+        {"Metric": "Mean PSNR (pre vs post)", "Value": mean_psnr},
+
+    ]
+
+).round(4)
+
+
+
+display(summary_table)
+
+
+
+# Akurasi deteksi per kelas
+
+success_counts = Counter([rec["label"] for rec in base_records])
+
+fail_counts = Counter([fail["label"] for fail in detection_failures])
+
+
+
+per_class_detection = []
+
+for label in sorted(set(list(success_counts.keys()) + list(fail_counts.keys()))):
+
+    total = success_counts[label] + fail_counts[label]
+
+    acc = success_counts[label] / total if total else np.nan
+
+    per_class_detection.append({"label": label, "det_accuracy": acc, "total_images": total})
+
+per_class_detection_df = pd.DataFrame(per_class_detection).sort_values("label")
+
+if not per_class_detection_df.empty:
+
+    display(per_class_detection_df)
+
+
+
+# PSNR/MSE agregat per kelas
+
+if not metrics_df.empty:
+
+    per_class_quality = metrics_df.groupby("label").agg({"mse": "mean", "psnr": "mean"}).round(4)
+
+    display(per_class_quality)
+
+else:
+
+    per_class_quality = pd.DataFrame()
+
+
+
+quantitative_summary = {
+
+    "summary_table": summary_table,
+
+    "per_class_detection": per_class_detection_df,
+
+    "per_class_quality": per_class_quality,
+
+}
+
+
+# %% [markdown]
+# # 9. Result Visualization: Histograms, Graphs, Tables
+# Bagian ini memenuhi syarat visualisasi tambahan: histogram probabilitas, tabel akurasi, grafik per kelas,
+# serta kurva pembelajaran sederhana.
+
+# %%
+# Visualisasi tambahan: histogram, tabel, dan grafik ringkas
+if evaluation_results:
+    classes = evaluation_results["classes"]
+    cm = evaluation_results["confusion_matrix"]
+    max_probs = evaluation_results["y_prob"].max(axis=1)
+
+    plt.figure(figsize=(6, 4))
+    plt.hist(max_probs, bins=10, range=(0, 1), color="#4c72b0", edgecolor="black")
+    plt.title("Histogram Probabilitas Prediksi (max)")
+    plt.xlabel("Probabilitas")
+    plt.ylabel("Jumlah Sampel")
+    plt.tight_layout()
+    plt.show()
+
+    class_acc_records = []
+    for idx, cls in enumerate(classes):
+        total = cm[idx].sum()
+        acc = cm[idx, idx] / total if total else np.nan
+        class_acc_records.append({"label": cls, "accuracy": acc, "support": int(total)})
+    class_acc_df = pd.DataFrame(class_acc_records).sort_values("label")
+    display(class_acc_df.round(3))
+
+    plt.figure(figsize=(7, 4))
+    sns.barplot(data=class_acc_df, x="label", y="accuracy", palette="crest")
+    plt.ylim(0, 1)
+    plt.title("Akurasi per Kelas")
+    plt.xlabel("Label")
+    plt.ylabel("Accuracy")
+    plt.tight_layout()
+    plt.show()
+else:
+    print("[INFO] Histogram probabilitas dilewati karena hasil evaluasi belum tersedia.")
+
+if single_sample_artifacts is not None:
+    plt.figure(figsize=(6, 4))
+    plt.hist(single_sample_artifacts["roi"].ravel(), bins=30, color="#dd8452", edgecolor="black")
+    plt.title("Histogram Intensitas ROI (contoh tunggal)")
+    plt.xlabel("Nilai Piksel")
+    plt.ylabel("Frekuensi")
+    plt.tight_layout()
+    plt.show()
+
+if quantitative_summary:
+    display(quantitative_summary.get("summary_table"))
+
+if not per_class_detection_df.empty:
+    plt.figure(figsize=(7, 4))
+    sns.barplot(data=per_class_detection_df, x="label", y="det_accuracy", palette="flare")
+    plt.ylim(0, 1)
+    plt.title("Akurasi Deteksi per Kelas")
+    plt.xlabel("Label")
+    plt.ylabel("Detection Accuracy")
+    plt.tight_layout()
+    plt.show()
+
+if isinstance(per_class_quality, pd.DataFrame) and not per_class_quality.empty:
+    fig, ax1 = plt.subplots(figsize=(7, 4))
+    per_class_quality["psnr"].plot(kind="bar", ax=ax1, color="#55a868")
+    ax1.set_ylabel("PSNR (dB)")
+    ax1.set_title("PSNR per Kelas")
+    plt.tight_layout()
+    plt.show()
+
+    fig, ax2 = plt.subplots(figsize=(7, 4))
+    per_class_quality["mse"].plot(kind="bar", ax=ax2, color="#c44e52")
+    ax2.set_ylabel("MSE")
+    ax2.set_title("MSE per Kelas")
+    plt.tight_layout()
+    plt.show()
+
+
+# %% [markdown]
+# # 10. Interactive Inference & Reporting
+# Tambahkan sel interaktif untuk melakukan inferensi ad-hoc serta ekspor laporan ringkas.
+# Ubah path gambar pada variabel `custom_image_path` untuk mencoba citra baru.
+
+# %%
+# Fungsi inferensi interaktif dan ekspor laporan
+from IPython.display import display
+
+def predict_custom_image(image_path: Path, include_eyes: bool = False):
+    if pipeline is None:
+        raise RuntimeError("Pipeline belum termuat. Pastikan Section 6 berhasil dijalankan atau model tersedia.")
+    artifacts = detailed_preprocess(image_path, include_eyes=include_eyes)
+    features_scaled = pipeline.named_steps["scaler"].transform([artifacts["features"]])
+    features_pca = pipeline.named_steps["pca"].transform(features_scaled)
+    probs = pipeline.named_steps["svc"].predict_proba(features_pca)[0]
+    classes = pipeline.named_steps["svc"].classes_
+    pred_idx = int(np.argmax(probs))
+    pred_label = classes[pred_idx]
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+    axes[0].imshow(cv2.cvtColor(artifacts["original_bgr"], cv2.COLOR_BGR2RGB))
+    axes[0].set_title("Original")
+    axes[0].axis("off")
+
+    sns.barplot(x=probs, y=classes, orient="h", ax=axes[1], palette="Blues_r")
+    axes[1].set_title("Probabilitas Kelas")
+    axes[1].set_xlim(0, 1)
+    plt.tight_layout()
+    plt.show()
+
+    prob_df = pd.DataFrame({"class": classes, "probability": probs}).sort_values("probability", ascending=False)
+    display(prob_df)
+    print(f"Prediksi: {pred_label} (prob {probs[pred_idx]:.2%})")
+    print(f"PSNR sampel ini: {artifacts['psnr']:.2f} dB | MSE: {artifacts['mse']:.4f}")
+    return {"prediction": pred_label, "probs": prob_df, "artifacts": artifacts}
+
+
+# Ganti path di bawah dengan citra uji lain sesuai kebutuhan
+custom_image_path = Path(f"{TEST_DIR}/Rifqi/20251208_082115.jpg") if single_sample_artifacts else None
+if custom_image_path and custom_image_path.exists():
+    _ = predict_custom_image(custom_image_path)
+else:
+    print("[INFO] Atur variabel custom_image_path ke file wajah yang ingin diuji.")
+
+# Contoh ekspor ringkas (tidak otomatis menimpa file)
+if evaluation_results:
+    export_df = evaluation_results["report_df"].copy()
+    export_path = ROOT_DIR / "notebooks" / "classification_report.csv"
+    export_df.to_csv(export_path, index=True)
+    print(f"Laporan klasifikasi disimpan ke {export_path}")

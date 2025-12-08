@@ -17,13 +17,55 @@ This is a face recognition system developed by **Kelompok 5** that uses:
 - **Principal Component Analysis (PCA)** for dimensionality reduction  
 - **Support Vector Machine (SVM)** for classification
 
-## How to Use
-1. Upload a photo containing a clear face
-2. The system will automatically:
-   - Detect the face in the image
-   - Preprocess and extract features using DWT
-   - Classify the face using the trained SVM model
-3. View the prediction result and confidence score
+## Quick Start
+
+### Using Makefile (Recommended)
+```bash
+# Build and run the application
+make compose-up
+
+# Or run in background
+make compose-up-d
+
+# View logs
+make logs
+
+# Stop the application
+make compose-down
+
+# Clean up everything
+make clean
+```
+
+### Manual Docker Commands
+```bash
+# Build the image
+docker build -t kelompok5-face-recognition .
+
+# Run the container
+docker run -p 7860:7860 kelompok5-face-recognition
+```
+
+### Local Development
+```bash
+# Install dependencies
+pip install -r requirements.txt
+
+# Run locally
+make dev
+# or
+python app.py
+```
+
+## Available Make Commands
+- `make help` - Show all available commands
+- `make build` - Build Docker image
+- `make compose-up` - Start with docker-compose (recommended)
+- `make dev` - Run locally for development
+- `make logs` - View application logs
+- `make stop` - Stop running containers
+- `make clean` - Clean up Docker resources
+- `make test` - Test application health
 
 ## Technical Details
 - Face Detection: Haar Cascade Classifier

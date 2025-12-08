@@ -271,11 +271,13 @@ def crop_lower_face_enhanced(img_bgr, landmarks, include_eyes=False):
 def extract_dwt_features(roi_gray):
     arr = roi_gray.astype(np.float32) / 255.0
     coeffs = pywt.wavedec2(arr, wavelet='haar', level=DWT_DECOMPOSITION_LEVEL)
-    LL = coeffs[0]
-    if not USE_ALL_SUBBANDS:
-        return LL.flatten()
-    LH, HL, HH = coeffs[1]
-    return np.concatenate([LL.flatten(), LH.flatten(), HL.flatten(), HH.flatten()])
+    all_coeffs = []
+    for coeff in coeffs:
+        if isinstance(coeff, tuple):
+            all_coeffs.extend(coeff)
+        else:
+            all_coeffs.append(coeff)
+    return np.concatenate([c.flatten() for c in all_coeffs])
 
 def preprocess_image(image):
     """Complete preprocessing pipeline"""

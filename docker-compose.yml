@@ -1,0 +1,12 @@
+version: '3.8'
+
+services:
+  face-recognition:
+    build: .
+    ports:
+      - "7860:7860"
+    container_name: kelompok5-face-recognition
+    environment:
+      - GRADIO_SERVER_NAME=0.0.0.0
+      - GRADIO_SERVER_PORT=7860
+    restart: unless-stopped
