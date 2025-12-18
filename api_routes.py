@@ -367,7 +367,10 @@ async def get_all_jurnal(start_date: Optional[str] = None, end_date: Optional[st
         entry_copy = entry.copy()
         entry_copy["formattedCreatedAt"] = _format_date_indonesian(created)
         filteredData.append(entry_copy)
-            
+
+    if (len(filteredData) > 0):
+        filteredData = sorted(filteredData, key=lambda x: _parse_date(x.get("createdAt")), reverse=True)
+
     return JSONResponse({
         "message": "Jurnal data retrieved successfully.",
         "data": filteredData
@@ -407,7 +410,7 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
         if end_dt and created > end_dt:
             continue
         # Format createdAt to Indonesian format
-        entry["createdAt"] = _format_date_indonesian(created)
+        entry["formattedCreatedAt"] = _format_date_indonesian(created)
         filteredData.append(entry)
 
         # Create PDF with landscape orientation for better table fit
@@ -419,7 +422,12 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
         # Header: print date and pencetak
         pencetak = current_user.username
         print_date = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
-        
+
+    if (len(filteredData) == 0):
+        return JSONResponse({"message": "No jurnal data found for the specified date range.", "data": []}, 404)
+
+    filteredData = sorted(filteredData, key=lambda x: _parse_date(x.get("createdAt")), reverse=True)
+
     def _draw_header(is_continuation=False):
         c.setFont("Helvetica-Bold", 14)
         title = "Rekap Jurnal (lanjutan)" if is_continuation else "Rekap Jurnal"
@@ -446,7 +454,7 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
 
     # Define columns with better proportions for landscape
     columns = [
-        ("createdAt", "Tanggal", 0.12),
+        ("formattedCreatedAt", "Tanggal", 0.12),
         ("kelas", "Kelas", 0.06),
         ("jam", "Jam", 0.04),
         ("mapel", "Mapel", 0.08),
