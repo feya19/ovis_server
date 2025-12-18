@@ -9,6 +9,7 @@ import uvicorn
 import gradio as gr
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from config import HOST, PORT
 from api_routes import router as api_router
@@ -37,6 +38,9 @@ app.add_middleware(
 
 # Include API routes
 app.include_router(api_router)
+
+# Mount static files for uploads
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
 # ---------------------------
 # Mount Gradio UI

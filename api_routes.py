@@ -7,7 +7,10 @@ from fastapi.responses import JSONResponse
 import os
 import shutil
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+# UTC+7 timezone (WIB - Waktu Indonesia Barat)
+WIB = timezone(timedelta(hours=7))
 from typing import Optional
 
 import cv2
@@ -17,10 +20,11 @@ from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel
 import io
 from fastapi.responses import StreamingResponse
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
 from reportlab.lib import colors
+from reportlab.pdfbase.pdfmetrics import stringWidth
 
 from auth import (
     Token, User, 
@@ -73,7 +77,7 @@ async def health_check():
         "status": "healthy",
         "model_loaded": is_model_loaded(),
         "dlib_landmarks_loaded": is_landmarks_loaded(),
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.now(WIB).isoformat()
     }
 
 
@@ -265,7 +269,8 @@ async def upload_jurnal(
     # --------------------------
     image_path = None
     if image:
-        image_path = os.path.join(UPLOAD_FOLDER, image.filename)
+        safe_filename = f"{current_user.username}_{image.filename}"
+        image_path = os.path.join(UPLOAD_FOLDER, safe_filename)
         with open(image_path, "wb") as buffer:
             shutil.copyfileobj(image.file, buffer)
     # --------------------------
@@ -273,7 +278,8 @@ async def upload_jurnal(
     # --------------------------
     video_path = None
     if video:
-        video_path = os.path.join(UPLOAD_FOLDER, video.filename)
+        safe_filename = f"{current_user.username}_{video.filename}"
+        video_path = os.path.join(UPLOAD_FOLDER, safe_filename)
         with open(video_path, "wb") as buffer:
             shutil.copyfileobj(video.file, buffer)
 
@@ -357,7 +363,10 @@ async def get_all_jurnal(start_date: Optional[str] = None, end_date: Optional[st
             continue
         if end_dt and created > end_dt:
             continue
-        filteredData.append(entry)
+        # Format createdAt to Indonesian format
+        entry_copy = entry.copy()
+        entry_copy["formattedCreatedAt"] = _format_date_indonesian(created)
+        filteredData.append(entry_copy)
             
     return JSONResponse({
         "message": "Jurnal data retrieved successfully.",
@@ -368,7 +377,7 @@ async def get_all_jurnal(start_date: Optional[str] = None, end_date: Optional[st
 
 @router.get("/jurnal/pdf")
 async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[str] = None, watermark: str = "", current_user: User = Depends(get_current_active_user)):
-    """Generate a PDF of jurnal entries between start_date and end_date (inclusive) with a watermark.
+    """Generate a PDF of jurnal entries between start_date and end_date (inclusive).
     Header includes print date and pencetak (user) name. Entries are shown as a table.
     """
     DATA_FILE = "uploads/data.json"
@@ -377,6 +386,9 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
 
     with open(DATA_FILE, "r") as f:
         data = json.load(f)
+
+    if (end_date is None):
+        end_date = datetime.now()
 
     start_dt = _parse_date(start_date)
     end_dt = _parse_date(end_date)
@@ -394,81 +406,156 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
             continue
         if end_dt and created > end_dt:
             continue
+        # Format createdAt to Indonesian format
+        entry["createdAt"] = _format_date_indonesian(created)
         filteredData.append(entry)
 
-    # Create PDF
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-    width, height = A4
+        # Create PDF with landscape orientation for better table fit
+        buf = io.BytesIO()
+        page_size = landscape(A4)
+        c = canvas.Canvas(buf, pagesize=page_size)
+        width, height = page_size
 
-    # Header: print date and pencetak
-    pencetak = current_user.username
-    print_date = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-    c.setFont("Helvetica-Bold", 13)
-    c.drawString(2 * cm, height - 2 * cm, f"Jurnal Report")
-    c.setFont("Helvetica", 10)
-    c.drawString(2 * cm, height - 2.7 * cm, f"Tanggal Cetak: {print_date}")
-    c.drawString(2 * cm, height - 3.4 * cm, f"Pencetak: {pencetak}")
-    range_text = ""
-    if start_date or end_date:
-        range_text = f"Range: {start_date or '...'} - {end_date or '...'}"
-        c.drawString(2 * cm, height - 4.1 * cm, range_text)
+        # Header: print date and pencetak
+        pencetak = current_user.username
+        print_date = datetime.now(WIB).strftime("%Y-%m-%d %H:%M:%S WIB")
+        
+    def _draw_header(is_continuation=False):
+        c.setFont("Helvetica-Bold", 14)
+        title = "Rekap Jurnal (lanjutan)" if is_continuation else "Rekap Jurnal"
+        c.drawString(1.5 * cm, height - 1.5 * cm, title)
+        c.setFont("Helvetica", 9)
+        c.drawString(1.5 * cm, height - 2.1 * cm, f"Tanggal Cetak: {print_date}")
+        c.drawString(1.5 * cm, height - 2.6 * cm, f"Pencetak: {pencetak}")
+        info_y = height - 3.1 * cm
+        if start_date:
+            c.drawString(1.5 * cm, info_y, f"Periode: {start_date}")
+            if end_date:
+                c.drawString(6 * cm, info_y, f"s/d {end_date}")
 
-    y = height - 5.2 * cm
-    left = 2 * cm
-    row_height = 16
-    col_widths = [2*cm, 2*cm, 1.2*cm, 3.5*cm, 3.5*cm, 3.5*cm, 3.5*cm, 2.5*cm, 3*cm]
+    _draw_header()
+
+    # Table layout: fit to landscape A4 with margins
+    left = 1.5 * cm
+    right_margin = 1.5 * cm
+    table_width = width - left - right_margin
+    padding = 0.15 * cm
+    line_height = 0.32 * cm
+    font_size = 7
+    header_font_size = 8
+
+    # Define columns with better proportions for landscape
     columns = [
-        ("createdAt", "Tanggal"),
-        ("kelas", "Kelas"),
-        ("jam", "Jam"),
-        ("mapel", "Mapel"),
-        ("tujuanPembelajaran", "Tujuan Pembelajaran"),
-        ("materiTopikPembelajaran", "Materi/Topik"),
-        ("kegiatanPembelajaran", "Kegiatan"),
-        ("dimensiProfilPelajarPancasila", "Dimensi Profil"),
-        ("createdBy", "Dibuat oleh"),
+        ("createdAt", "Tanggal", 0.12),
+        ("kelas", "Kelas", 0.06),
+        ("jam", "Jam", 0.04),
+        ("mapel", "Mapel", 0.08),
+        ("tujuanPembelajaran", "Tujuan Pembelajaran", 0.17),
+        ("materiTopikPembelajaran", "Materi/Topik", 0.17),
+        ("kegiatanPembelajaran", "Kegiatan", 0.17),
+        ("dimensiProfilPelajarPancasila", "Dimensi Pancasila", 0.13),
+        ("createdBy", "Pembuat", 0.06),
     ]
+    col_widths = [w * table_width for _, _, w in columns]
+    y = height - 3.6 * cm
 
-    def _draw_watermark():
-        c.saveState()
-        c.setFillColor(colors.lightgrey)
-        c.setFont("Helvetica", 60)
-        c.translate(width / 2, height / 2)
-        c.rotate(45)
-        c.drawCentredString(0, 0, watermark or "Kelompok5")
-        c.restoreState()
+    def _wrap_text_improved(text, max_width_pt, font_name="Helvetica", f_size=7):
+        """Wrap text with character-level breaking for long words."""
+        text = str(text).strip()
+        if not text:
+            return [""]
+        
+        effective_width = max_width_pt - (2 * padding)
+        lines = []
+        
+        for paragraph in text.split('\n'):
+            words = paragraph.split()
+            if not words:
+                lines.append("")
+                continue
+                
+            current_line = ""
+            for word in words:
+                test_line = f"{current_line} {word}".strip() if current_line else word
+                if stringWidth(test_line, font_name, f_size) <= effective_width:
+                    current_line = test_line
+                else:
+                    if current_line:
+                        lines.append(current_line)
+                    # Check if single word is too long - break it
+                    if stringWidth(word, font_name, f_size) > effective_width:
+                        # Break word character by character
+                        broken = ""
+                        for char in word:
+                            if stringWidth(broken + char, font_name, f_size) <= effective_width:
+                                broken += char
+                            else:
+                                if broken:
+                                    lines.append(broken)
+                                broken = char
+                        current_line = broken
+                    else:
+                        current_line = word
+            if current_line:
+                lines.append(current_line)
+        
+        return lines if lines else [""]
 
-    def _new_page():
-        _draw_watermark()
-        c.showPage()
-        # redraw table header on new page
-        c.setFont("Helvetica-Bold", 13)
-        c.drawString(2 * cm, height - 2 * cm, f"Jurnal Report (cont.)")
-        c.setFont("Helvetica", 10)
-        c.drawString(2 * cm, height - 2.7 * cm, f"Tanggal Cetak: {print_date}")
-        c.drawString(2 * cm, height - 3.4 * cm, f"Pencetak: {pencetak}")
-        if start_date or end_date:
-            c.drawString(2 * cm, height - 4.1 * cm, range_text)
-        _draw_table_header()
+    def _draw_cell_background(x, y_top, w, h, color):
+        """Draw cell background."""
+        c.setFillColor(color)
+        c.rect(x, y_top - h, w, h, fill=1, stroke=0)
+
+    def _draw_cell_borders(x_start, y_top, y_bottom, col_widths_list):
+        """Draw clean borders for the table."""
+        c.setLineWidth(0.5)
+        c.setStrokeColor(colors.Color(0.4, 0.4, 0.4))
+        
+        # Draw all vertical lines
+        x = x_start
+        for i in range(len(col_widths_list) + 1):
+            c.line(x, y_top, x, y_bottom)
+            if i < len(col_widths_list):
+                x += col_widths_list[i]
+        
+        # Draw horizontal lines
+        c.line(x_start, y_top, x_start + sum(col_widths_list), y_top)
+        c.line(x_start, y_bottom, x_start + sum(col_widths_list), y_bottom)
 
     def _draw_table_header():
         nonlocal y
-        c.setFont("Helvetica-Bold", 10)
+        header_height = 0.6 * cm
+        y_start = y
+        
+        # Draw header background
+        c.setFillColor(colors.Color(0.6, 0.6, 0.6))
+        c.rect(left, y - header_height, sum(col_widths), header_height, fill=1, stroke=0)
+        
+        # Draw header text
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", header_font_size)
         x = left
-        for idx, (_, col_name) in enumerate(columns):
-            c.drawString(x, y, col_name)
+        for idx, (_, col_name, _) in enumerate(columns):
+            # Center text in cell
+            text_width = stringWidth(col_name, "Helvetica-Bold", header_font_size)
+            x_centered = x + (col_widths[idx] - text_width) / 2
+            c.drawString(x_centered, y - 0.4 * cm, col_name)
             x += col_widths[idx]
-        y -= row_height
-        c.setLineWidth(0.5)
-        c.setStrokeColor(colors.grey)
-        c.line(left, y + row_height, left + sum(col_widths), y + row_height)
-        c.line(left, y, left + sum(col_widths), y)
+        
+        y -= header_height
+        _draw_cell_borders(left, y_start, y, col_widths)
+        c.setFillColor(colors.black)
+
+    def _new_page():
+        nonlocal y
+        c.showPage()
+        _draw_header(is_continuation=True)
+        y = height - 3.6 * cm
+        _draw_table_header()
 
     if not filteredData:
         c.setFont("Helvetica", 12)
-        c.drawString(left, y, "No jurnal entries in the specified date range.")
-        _draw_watermark()
+        c.drawString(left, y - 1 * cm, "Tidak ada data jurnal dalam rentang tanggal yang ditentukan.")
         c.save()
         buf.seek(0)
         filename = f"jurnal_{start_date or 'all'}_{end_date or 'all'}.pdf"
@@ -476,38 +563,58 @@ async def get_jurnal_pdf(start_date: Optional[str] = None, end_date: Optional[st
 
     _draw_table_header()
 
-    c.setFont("Helvetica", 9)
+    row_num = 0
     for entry in filteredData:
-        if y < 3 * cm:
-            _new_page()
-            y = height - 5.2 * cm
-            c.setFont("Helvetica", 9)
-        x = left
-        for idx, (key, _) in enumerate(columns):
+        # Calculate row height needed
+        row_lines = []
+        max_lines = 1
+        for idx, (key, _, _) in enumerate(columns):
             val = str(entry.get(key, ""))
-            # Wrap text if too long for the column
-            max_chars = int(col_widths[idx] // 0.18 / cm)  # rough estimate
-            lines = []
-            while val:
-                lines.append(val[:max_chars])
-                val = val[max_chars:]
+            lines = _wrap_text_improved(val, col_widths[idx], "Helvetica", font_size)
+            row_lines.append(lines)
+            max_lines = max(max_lines, len(lines))
+        
+        row_height = max(max_lines * line_height + 0.2 * cm, 0.5 * cm)
+        
+        # Check if we need a new page
+        if y - row_height < 1.5 * cm:
+            _new_page()
+        
+        y_start = y
+        
+        # Alternating row background
+        if row_num % 2 == 0:
+            bg_color = colors.Color(0.95, 0.95, 0.95)
+        else:
+            bg_color = colors.white
+        c.setFillColor(bg_color)
+        c.rect(left, y - row_height, sum(col_widths), row_height, fill=1, stroke=0)
+        
+        # Draw cell content
+        c.setFillColor(colors.black)
+        c.setFont("Helvetica", font_size)
+        x = left
+        for idx, lines in enumerate(row_lines):
+            y_text = y - 0.25 * cm
             for line in lines:
-                c.drawString(x, y, line)
-                y -= 10
-                if y < 3 * cm:
-                    _new_page()
-                    y = height - 5.2 * cm
-                    c.setFont("Helvetica", 9)
-                    x = left
+                c.drawString(x + padding, y_text, line)
+                y_text -= line_height
             x += col_widths[idx]
-        y += 10  # restore y after last column
+        
         y -= row_height
+        _draw_cell_borders(left, y_start, y, col_widths)
+        row_num += 1
 
-    _draw_watermark()
+    # Footer with page number
+    c.setFont("Helvetica", 8)
+    c.setFillColor(colors.grey)
+    c.drawRightString(width - 1.5 * cm, 1 * cm, f"Halaman 1")
+
     c.save()
     buf.seek(0)
     filename = f"jurnal_{start_date or 'all'}_{end_date or 'all'}.pdf"
     return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": f"attachment; filename=\"{filename}\""})
+
 
 def _parse_date(s: Optional[str]):
     if not s:
@@ -522,3 +629,18 @@ def _parse_date(s: Optional[str]):
         return datetime.fromisoformat(s)
     except Exception:
         return None
+
+
+def _format_date_indonesian(dt: Optional[datetime]) -> str:
+    """Format datetime to Indonesian: Hari, dd Bulan YYYY"""
+    if not dt:
+        return ""
+    
+    days = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+    months = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", 
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+    
+    day_time = dt.strftime("%H:%M")
+    day_name = days[dt.weekday()]
+    month_name = months[dt.month - 1]
+    return f"{day_name}, {dt.day:02d} {month_name} {dt.year}, {day_time}"
