@@ -1,0 +1,93 @@
+[
+  {
+    "kelas": "TI-3C",
+    "mapel": "Pemrogramman Mobile",
+    "jam": 1,
+    "tujuanPembelajaran": "Memahami cara mengirim data ke server",
+    "materiTopikPembelajaran": "Presistensi Server Bagian-1",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 08:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Nabel"
+  },
+  {
+    "kelas": "TI-3C",
+    "mapel": "Pemrogramman Mobile",
+    "jam": 2,
+    "tujuanPembelajaran": "Memahami cara mengirim data ke server",
+    "materiTopikPembelajaran": "Presistensi Server Bagian-1",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 10:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Nabel"
+  },
+  {
+    "kelas": "TI-3C",
+    "mapel": "Pemrogramman Mobile",
+    "jam": 3,
+    "tujuanPembelajaran": "Memahami cara mengirim data ke server",
+    "materiTopikPembelajaran": "Presistensi Server Bagian-1",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 12:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Nabel"
+  },
+  {
+    "kelas": "TI-3A",
+    "mapel": "Machine Learning",
+    "jam": 1,
+    "tujuanPembelajaran": "Memahami cara deploy model ke server",
+    "materiTopikPembelajaran": "Hugging Face Deployment",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 08:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Adib"
+  },
+  {
+    "kelas": "TI-3A",
+    "mapel": "Machine Learning",
+    "jam": 2,
+    "tujuanPembelajaran": "Memahami cara deploy model ke server",
+    "materiTopikPembelajaran": "Hugging Face Deployment",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 10:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Adib"
+  },
+  {
+    "kelas": "TI-3A",
+    "mapel": "Machine Learning",
+    "jam": 3,
+    "tujuanPembelajaran": "Memahami cara deploy model ke server",
+    "materiTopikPembelajaran": "Hugging Face Deployment",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 12:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Adib"
+  },
+  {
+    "kelas": "TI-3A",
+    "mapel": "Machine Learning",
+    "jam": 4,
+    "tujuanPembelajaran": "Memahami cara deploy model ke server",
+    "materiTopikPembelajaran": "Hugging Face Deployment",
+    "kegiatanPembelajaran": "Teori, praktikum",
+    "dimensiProfilPelajarPancasila": "Kemanusiaan yang adil dan beradab",
+    "createdAt": "2025-12-16 12:18:00",
+    "image": "uploads\\backdrop.jpg",
+    "video": "uploads\\Progress-P12.mp4",
+    "createdBy": "Adib"
+  }
+]
